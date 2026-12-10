@@ -14,7 +14,8 @@ pids=()
 cleanup() { for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
 trap cleanup EXIT
 
-python3 -I "$here/tests/mock_torbox.py" $mport > "$work/mock.log" 2>&1 &
+mkdir -p "$work/served"
+MOCK_DIR=$work/served python3 -E "$here/tests/mock_torbox.py" $mport > "$work/mock.log" 2>&1 &
 pids+=($!)
 sport=18323 # a stand-in for shsrv's pkg_install (Stream Install)
 python3 -I "$here/tests/fake_shsrv.py" $sport "$work/installs.txt" > "$work/shsrv.log" 2>&1 &
@@ -26,7 +27,8 @@ app_env=(TORBOX_API_BASE=http://127.0.0.1:$mport/v1/api RD_API_BASE=http://127.0
     TORBOX_UPDATE_URL=http://127.0.0.1:$mport/repos/x/debrid-manager-ps5/releases/latest TORBOX_APP_DIR=$work/app TORBOX_DOWNLOADS=$work/dl
     TORBOX_ROOTS=$work TORBOX_PORT=$port TORBOX_LOW_SPEED_TIME=2 TORBOX_STALL_MS=4000 TORBOX_RETRY_MAX_MS=500 TORBOX_LEGACY_PORT=0
     TORBOX_SHSRV_PORT=$sport TORBOX_INSTALL_QUIET_MS=1500 TORBOX_INSTALL_STALL_MS=6000 TORBOX_INSTALL_CANCEL_MS=2000 TORBOX_INSTALL_SAVE_MS=300
-    TORBOX_TEST_NET_DOWN_FILE=$work/net-down)
+    TORBOX_TEST_NET_DOWN_FILE=$work/net-down DEBRID_TEST_KILL_SOCKET_FILE=$work/kill-socket
+    DEBRID_TEST_FREE_FILE=$work/free DEBRID_SPACE_RESERVE=0 DEBRID_TEST_OTHER_DRIVE=$work/drive2)
 start_app() { # [VAR=value ...]: starts the app with the test's settings (and these extra ones)
     env "${app_env[@]}" ${1+"$@"} "$bin" >> "$work/app.log" 2>&1 &
     app_pid=$!
@@ -142,7 +144,7 @@ check "download folder outside roots refused" bash -c "grep -q 'not allowed' <<<
 wait_jobs() { # until no job is queued/starting/downloading, max $1 s
     for _ in $(seq $(($1 * 5))); do
         local j; j=$(get jobs) || j= # no answer (the socket is being reopened) says nothing about the jobs
-        [[ $j == *'"jobs"'* ]] && ! grep -q '"state":"\(queued\|starting\|downloading\)"' <<<"$j" && return 0
+        [[ $j == *'"jobs"'* ]] && ! grep -q '"state":"\(queued\|starting\|downloading\|unpacking\|moving\)"' <<<"$j" && return 0
         sleep 0.2
     done
     return 1
@@ -536,6 +538,117 @@ check "rest mode: it asked for a new link on waking up" bash -c "grep -q 'the co
 n=$(curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["unrestrict"]["https://real-debrid.com/d/HIST"]')
 check "rest mode: each attempt made its own signed-in link request ($n calls)" test "$n" -eq 7
 post logout -d provider=realdebrid > /dev/null
+
+# The system can also kill the page's socket with no wake-up at all.
+touch "$work/kill-socket"
+for _ in $(seq 50); do [[ ! -e $work/kill-socket ]] && break; sleep 0.1; done
+sleep 1
+for _ in $(seq 50); do page_up && break; sleep 0.2; done
+check "a dead socket is noticed and replaced" bash -c "grep -q 'socket stopped working' $work/app/log.txt && curl -s -m 2 $base/api/status | grep -q providers"
+
+# ---------- shared settings, unpacking, disk space ----------
+cp "$here"/tests/fixtures/old.part*.rar "$here/tests/fixtures/locked.zip" "$work/served/"
+python3 -I - "$work/served" <<'PY'
+import io, sys, zipfile
+d = sys.argv[1]
+inner = io.BytesIO()
+with zipfile.ZipFile(inner, "w") as z:
+    z.writestr("game.pkg", b"P" * 300000)
+with zipfile.ZipFile(d + "/release.zip", "w") as z:
+    z.writestr("cd1/inner.zip", inner.getvalue())
+    z.writestr("info.txt", "hello")
+PY
+job_field() { get jobs | jq_ "([j for j in d['jobs'] if j['id']==$1] or [{}])[0].get('$2')"; }
+wait_job() { # id, state, seconds
+    for _ in $(seq $(($3 * 10))); do [[ $(job_field "$1" state) == "$2" ]] && return 0; sleep 0.1; done
+    echo "     job $1 is $(job_field "$1" state): $(job_field "$1" err)"; return 1
+}
+fetch() { # folder name [more curl args]: queues a file served from $work/served, prints the job id
+    local folder=$1 name=$2; shift 2
+    post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/local/$name" -d "name=$name" \
+        --data-urlencode "folder=$folder" "$@" | jq_ 'd.get("id", d.get("error"))'
+}
+post jobs/clear > /dev/null
+post settings --data-urlencode "folder=$work/dl/default" > /dev/null
+check "settings: the download folder is saved and reported" bash -c \
+    "[[ \$(curl -s $base/api/status | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[\"default_folder\"])') == $work/dl/default ]] && grep -q 'folder=$work/dl/default' $work/app/settings.txt"
+check "settings: a folder outside the drives is refused" bash -c \
+    "[[ \$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Debrid-Manager: 1' -d folder=/etc $base/api/settings) == 403 ]]"
+
+u=$work/dl/unzip
+id=$(fetch "$u" release.zip)
+check "unpack: a zip inside a zip is unpacked after downloading" wait_job "$id" done 30
+check "unpack: the files land in the download folder, the archives are gone" bash -c \
+    "[[ \$(cd $u && find . -type f | LC_ALL=C sort | tr '\n' ' ') == './game.pkg ./info.txt ' ]]"
+
+r=$work/dl/unrar
+a=$(fetch "$r" old.part1.rar); wait_job "$a" done 20 || true
+sleep 0.5
+check "unpack: one part alone waits for the others" bash -c "[[ -f $r/old.part1.rar && \$(curl -s $base/api/jobs) == *'download all of them'* ]]"
+b=$(fetch "$r" old.part2.rar); wait_job "$b" done 20 || true
+c=$(fetch "$r" old.part3.rar); wait_job "$c" done 30 || true
+check "unpack: the last part unpacks the set and removes it" bash -c \
+    "[[ \$(cd $r && ls | tr '\n' ' ') == 'LibarchiveAddingTest.html ' ]]"
+
+p=$work/dl/locked
+id=$(fetch "$p" locked.zip)
+check "password: a locked archive fails and is kept" wait_job "$id" failed 20
+check "password: the page is told it needs one" test "$(job_field "$id" needpass)" = True
+post jobs/password -d "id=$id" -d password=wrong > /dev/null
+sleep 1
+check "password: a wrong one asks again" bash -c "[[ \$(curl -s $base/api/jobs) == *'wrong password'* ]]"
+# It still asks after a restart, and the password itself was never written down.
+kill "$app_pid"; wait "$app_pid" 2>/dev/null || true
+start_app
+id=$(get jobs | jq_ "[j['id'] for j in d['jobs'] if j['name'] == 'locked.zip'][0]") # numbers are new after a restart
+check "password: still asked for after a restart" test "$(job_field "$id" needpass)" = True
+check "password: never written to the queue or the log" bash -c "! grep -q 'wrong\b.*test\|password=' $work/app/queue.tsv $work/app/log.txt"
+post jobs/password -d "id=$id" -d password=test > /dev/null
+check "password: the right one unpacks" wait_job "$id" done 20
+check "password: the file is there and the zip is gone" bash -c "[[ -s $p/secret.txt && ! -e $p/locked.zip ]]"
+
+post settings -d unpack=0 > /dev/null
+k=$work/dl/keep-zip
+id=$(fetch "$k" release.zip); wait_job "$id" done 20 || true
+check "unpack: switched off, the archive stays as it is" bash -c "[[ \$(ls $k) == release.zip ]]"
+post settings -d unpack=1 > /dev/null
+
+mkdir -p "$work/small" "$work/dl/big"
+printf '%s 1000000\n%s 100000000000\n' "$work/small" "$work/dl/big" > "$work/free"
+code=$(post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/5000000" -d name=big.bin -d size=5000000 \
+    --data-urlencode "folder=$work/small" -o "$work/nospace.json" -w '%{http_code}')
+check "space: a download that cannot fit is refused ($code)" bash -c "[[ $code == 507 ]] && grep -q '\"nospace\":true' $work/nospace.json"
+check "space: an archive needs room to be unpacked too" bash -c \
+    "[[ \$(curl -s '$base/api/space?folder=$work/small&need=600000&archive=600000') == *'\"fits\":false'* ]]"
+check "space: what fits is accepted" bash -c "[[ \$(curl -s '$base/api/space?folder=$work/small&need=600000') == *'\"fits\":true'* ]]"
+
+# Size not known beforehand: caught when the download starts, and it can go elsewhere.
+id=$(post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/5000000" -d name=late.bin \
+    --data-urlencode "folder=$work/small" | jq_ 'd["id"]')
+check "space: found when it starts" wait_job "$id" failed 20
+check "space: the page is told it is the space" test "$(job_field "$id" nospace)" = True
+post jobs/move -d "id=$id" --data-urlencode "folder=$work/dl/big" > /dev/null
+check "space: moved to a folder with room, it downloads" wait_job "$id" done 30
+check "space: moved download content" verify "$work/dl/big/late.bin" 5000000
+rm -f "$work/free"
+
+# A half-done download moves with what it has: on the same drive and to another one.
+for target in "$work/dl/moved" "$work/drive2/moved"; do
+    rm -rf "$work/dl/half"
+    id=$(post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((40 * 1048576))?rate=2000000" \
+        -d name=half.bin --data-urlencode "folder=$work/dl/half" | jq_ 'd["id"]')
+    sleep 2.5
+    post jobs/pause -d "id=$id" > /dev/null; wait_job "$id" paused 20 || true
+    had=$(job_field "$id" done)
+    post jobs/move -d "id=$id" --data-urlencode "folder=$target" > /dev/null
+    check "move to ${target#"$work/"}: keeps what it had ($had bytes) and finishes" wait_job "$id" done 90
+    check "move to ${target#"$work/"}: content whole, nothing left behind" bash -c \
+        "[[ -z \$(ls $work/dl/half 2>/dev/null) ]] && grep -q 'resumed' $work/app/log.txt && [[ \$(wc -c < $target/half.bin) -eq $((40 * 1048576)) ]]"
+    check "move to ${target#"$work/"}: bytes exact" verify "$target/half.bin" $((40 * 1048576))
+    post jobs/clear > /dev/null
+done
+
+check "unpacking on real zip and rar files (tests/test_unpack.sh)" bash -c "'$BASH' '$here/tests/test_unpack.sh' > $work/unpack.log 2>&1"
 
 # ---------- the page itself ----------
 if command -v node > /dev/null; then

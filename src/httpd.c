@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -64,7 +65,9 @@ static const char *status_text(int s) {
     case 206: return "Partial Content";
     case 416: return "Range Not Satisfiable";
     case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
     case 413: return "Payload Too Large";
+    case 507: return "Insufficient Storage";
     case 500: return "Internal Server Error";
     case 502: return "Bad Gateway";
     default: return "Status";
@@ -229,13 +232,16 @@ int httpd_listen(int port) {
     return s;
 }
 
-// Waits up to ms for a connection. 1 = one is waiting, 0 = the time passed, -1 = a stop was asked for.
+// Waits up to ms for a connection. 1 = one is waiting, 0 = the time passed, -1 = a stop was asked for,
+// -2 = the socket is dead.
 static int wait_visitor(int s, int ms) {
     struct pollfd p = {s, POLLIN, 0};
     int r;
     do r = poll(&p, 1, ms);
     while (r < 0 && errno == EINTR); // a signal: asked again below
-    return g_stop ? -1 : r > 0 && (p.revents & POLLIN) ? 1 : 0;
+    if (g_stop) return -1;
+    if (r < 0 || (r > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))) return -2;
+    return r > 0 && (p.revents & POLLIN) ? 1 : 0;
 }
 
 int httpd_run(int listen_fd) {
@@ -248,12 +254,27 @@ int httpd_run(int listen_fd) {
     plat_local_ipv4(addr, sizeof addr);
     memcpy(shown, addr, sizeof shown);
     int64_t reopen_ms = 0, last_check_ms = 0; // reopen_ms: when to open the socket again, 0 = not planned yet
+    int failures = 0;                         // accept() calls in a row that gave nothing
     while (!g_stop) {
         int ready = s >= 0 ? wait_visitor(s, 500) : 0; // while there is no socket, this is just the loop's tick
         if (g_stop) break;
+#ifndef __PROSPERO__
+        const char *kill_file = getenv("DEBRID_TEST_KILL_SOCKET_FILE"); // tests: the system kills the socket
+        if (s >= 0 && kill_file && !access(kill_file, F_OK)) {
+            int dead = open("/dev/null", O_RDONLY); // the descriptor stays, and is no socket any more
+            dup2(dead, s);
+            close(dead);
+            unlink(kill_file);
+        }
+#endif
         if (s < 0) plat_sleep_ms(500);
         else if (ready > 0) {
             int c = accept(s, NULL, NULL);
+            if (c >= 0) failures = 0;
+            else if (errno != EINTR) {
+                failures++;
+                plat_sleep_ms(100); // a socket that only ever fails must not become a busy loop
+            }
             if (c >= 0) {
                 setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                 pthread_mutex_lock(&g_conn_lock);
@@ -270,6 +291,15 @@ int httpd_run(int listen_fd) {
                     close(c);
                 }
             }
+        }
+        // The system can also kill the socket with no wake-up to go by (it happened on the console): without this the
+        // loop would spin on it forever and the page would never answer again.
+        if (s >= 0 && (ready == -2 || failures >= 10)) {
+            plat_log("the page's socket stopped working: opening it again");
+            close(s);
+            s = -1;
+            reopen_ms = 0;
+            failures = 0;
         }
         // Once a second: the address, and whether the console resumed.
         int64_t now = plat_now_ms();

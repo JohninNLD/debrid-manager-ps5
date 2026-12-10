@@ -2,6 +2,7 @@
 "use strict";
 
 const $ = (s) => document.querySelector(s);
+if (typeof navigator !== "undefined" && /PlayStation 5/.test(navigator.userAgent)) document.documentElement.classList.add("tv");
 const PROVIDERS = {
   torbox: {
     title: "TorBox",
@@ -28,6 +29,9 @@ const state = {
   tab: { torbox: "torrents", realdebrid: "rd-torrents", premiumize: "pm-cloud" },
   lists: {}, open: new Set(), rdInfo: {}, pmFiles: {}, pmPath: [], signin: {}, status: null, jobs: [], installs: [],
   pollTimer: 0, signinTimer: 0,
+  view: hashProvider === "downloads" || hashProvider === "settings" ? hashProvider : "provider",
+  quick: new Set(), // the quick filters that are on
+  settings: null, free: -1, asked: null, // asked: failed jobs the user has been prompted about
   updateChecked: false,
 };
 
@@ -85,11 +89,81 @@ function duration(s) {
 const curTab = () => state.tab[state.provider];
 const prov = () => state.status && state.status.providers[state.provider];
 
+// ---------- quick filters ----------
+// Release names say what a thing is for: the platform, its title ID (CUSA = PS4, PPSA = PS5), FPKG or a .pkg file.
+const QUICK = {
+  ps4: /(^|[^a-z0-9])(ps4|cusa\d{5})/i,
+  ps5: /(^|[^a-z0-9])(ps5|ppsa\d{5})/i,
+  fpkg: /fpkg|\.(pkg|ffpkg)([^a-z0-9]|$)/i,
+};
+// text: an item's name and its files' names. PS4 and PS5 together mean either; FPKG narrows what is left.
+function matchesQuick(text, on) {
+  const platforms = ["ps4", "ps5"].filter((k) => on.has(k));
+  return (!platforms.length || platforms.some((k) => QUICK[k].test(text))) && (!on.has("fpkg") || QUICK.fpkg.test(text));
+}
+const textOf = (it) => [it.name, it.filename, ...(Array.isArray(it.files) ? it.files.map((f) => f.name || f.path) : [])]
+  .filter(Boolean).join("\n");
+function wanted(it) {
+  const q = $("#filter").value.trim().toLowerCase();
+  return (!q || String(it.name || it.filename || "").toLowerCase().includes(q)) && matchesQuick(textOf(it), state.quick);
+}
+document.querySelectorAll("#quick button").forEach((b) => b.addEventListener("click", () => {
+  const k = b.dataset.quick;
+  if (state.quick.has(k)) state.quick.delete(k); else state.quick.add(k);
+  b.classList.toggle("active", state.quick.has(k));
+  b.setAttribute("aria-pressed", String(state.quick.has(k)));
+  renderList();
+}));
+
 // ---------- providers, login ----------
 document.querySelectorAll("#providers button").forEach((b) => b.addEventListener("click", () => {
-  state.provider = b.dataset.provider; savePref("provider", state.provider);
-  history.replaceState(null, "", "#" + state.provider);
+  if (b.dataset.view) state.view = b.dataset.view;
+  else { state.view = "provider"; state.provider = b.dataset.provider; savePref("provider", state.provider); }
+  history.replaceState(null, "", "#" + (state.view === "provider" ? state.provider : state.view));
   render();
+}));
+
+// ---------- the download folder and the other settings (saved on the console) ----------
+function folder() { return state.status.default_folder; }
+
+async function loadSettings() {
+  let s;
+  try { s = await api("settings"); } catch (e) { return; }
+  state.settings = s;
+  state.status.default_folder = s.folder;
+  state.free = s.free;
+  renderSettings();
+}
+
+function renderSettings() {
+  document.querySelectorAll(".save-path").forEach((e) => { e.textContent = folder(); });
+  document.querySelectorAll(".save-free").forEach((e) => { e.textContent = state.free >= 0 ? size(state.free) + " free" : ""; });
+  const s = state.settings;
+  if (!s) return;
+  $("#unpack").checked = s.unpack;
+  $("#delete-archives").checked = s.delete_archives;
+  $("#delete-archives").disabled = !s.unpack;
+  $("#connections").value = String(s.connections);
+  $("#parallel").value = String(s.parallel);
+}
+
+async function saveSettings(change) {
+  try {
+    state.settings = await api("settings", change);
+  } catch (e) { toast(e.message); return false; }
+  state.status.default_folder = state.settings.folder;
+  state.free = state.settings.free;
+  renderSettings();
+  return true;
+}
+
+for (const [id, key] of [["#unpack", "unpack"], ["#delete-archives", "delete"]])
+  $(id).addEventListener("change", () => saveSettings({ [key]: $(id).checked ? "1" : "0" }));
+for (const [id, key] of [["#connections", "connections"], ["#parallel", "parallel"]])
+  $(id).addEventListener("change", () => saveSettings({ [key]: $(id).value }));
+document.querySelectorAll(".change-folder").forEach((b) => b.addEventListener("click", async () => {
+  const path = await pickFolder(folder());
+  if (path && await saveSettings({ folder: path })) toast("Downloads now go to " + path);
 }));
 
 async function loadStatus() {
@@ -101,8 +175,8 @@ async function loadStatus() {
     return;
   }
   setConn(true);
-  if (!$("#folder").value) $("#folder").value = loadPref("folder", state.status.default_folder);
   render();
+  loadSettings();
   pollSignin(state.provider);
   pollJobs();
   if (!state.updateChecked) { state.updateChecked = true; checkUpdate(false); }
@@ -116,7 +190,7 @@ async function checkUpdate(manual) {
   if (r.newer) {
     box.replaceChildren(el("span", {}, "Update available: " + r.latest + " (you have " + r.current + ")."),
       r.url ? el("a", { href: r.url, target: "_blank", rel: "noopener" }, "Release notes and download") : null,
-      el("span", { class: "muted small" }, "Replace the files on the console, then press Stop server and open the tile again; downloads resume."));
+      el("span", { class: "muted small" }, "Send the new debrid-manager.elf to the console. It replaces the running server and downloads resume."));
     box.classList.remove("hidden");
   } else box.classList.add("hidden");
   if (manual) toast(r.newer ? "Update available: " + r.latest : r.error ? "Update check: " + r.error : "Up to date (" + r.current + ")");
@@ -140,12 +214,26 @@ function accountText(id) {
 function render() {
   const s = state.status, P = PROVIDERS[state.provider], p = prov();
   document.querySelectorAll("#providers button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.provider === state.provider);
-    b.replaceChildren(PROVIDERS[b.dataset.provider].title,
-      s.providers[b.dataset.provider].logged_in ? el("span", { class: "dot", title: "logged in" }) : "");
+    const id = b.dataset.provider;
+    b.classList.toggle("active", state.view === "provider" ? id === state.provider : b.dataset.view === state.view);
+    if (id) b.replaceChildren(PROVIDERS[id].title, s.providers[id].logged_in ? el("span", { class: "dot", title: "logged in" }) : "");
   });
+  const viaRd = s.providers.realdebrid.logged_in, viaPm = s.providers.premiumize.logged_in;
+  $("#url-via-wrap").classList.toggle("hidden", !viaRd && !viaPm);
+  $("#url-via").querySelector("[value=rd]").hidden = !viaRd;
+  $("#url-via").querySelector("[value=pm]").hidden = !viaPm;
+  $("#url-via").value = state.provider === "realdebrid" && viaRd ? "rd" : state.provider === "premiumize" && viaPm ? "pm" :
+    viaRd ? "rd" : viaPm ? "pm" : "url";
+  renderSettings();
+  updateBadge();
+  const mine = state.view === "provider";
+  $("#downloads-view").classList.toggle("hidden", state.view !== "downloads");
+  $("#settings-view").classList.toggle("hidden", state.view !== "settings");
+  $("#login").classList.toggle("hidden", !mine || p.logged_in);
+  $("#app").classList.toggle("hidden", !mine || !p.logged_in);
+  if (state.view === "downloads") return renderJobs();
+  if (!mine) return;
   if (!p.logged_in) {
-    $("#login").classList.remove("hidden"); $("#app").classList.add("hidden");
     $("#login-title").textContent = "Sign in to " + P.title;
     $("#login-help").textContent = p.sign_in_available === false ?
       P.title + " cannot be signed in to in this build (it needs this app's " + P.title + " client ID)." : P.help;
@@ -153,19 +241,10 @@ function render() {
     renderSignin(state.signin[state.provider] || { phase: "idle" });
     return;
   }
-  $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
   $("#account").textContent = P.title + ": " + accountText(state.provider) + " · " + s.mode + " " + s.version;
   $("#logout").textContent = "Log out of " + P.title;
-  const viaRd = s.providers.realdebrid.logged_in, viaPm = s.providers.premiumize.logged_in;
-  $("#url-via-wrap").classList.toggle("hidden", !viaRd && !viaPm);
-  $("#url-via").querySelector("[value=rd]").hidden = !viaRd;
-  $("#url-via").querySelector("[value=pm]").hidden = !viaPm;
-  $("#url-via").value = state.provider === "realdebrid" && viaRd ? "rd" : state.provider === "premiumize" && viaPm ? "pm" :
-    viaRd ? "rd" : viaPm ? "pm" : "url";
-  $("#tabs").replaceChildren(...P.tabs.map(([id, label]) => el("button", { "data-tab": id, onclick: () => showTab(id) }, label)),
-    el("button", { "data-tab": "downloads", onclick: () => showTab("downloads") }, "Downloads ", el("span", { id: "badge", class: "badge hidden" }, "0")));
+  $("#tabs").replaceChildren(...P.tabs.map(([id, label]) => el("button", { "data-tab": id, onclick: () => showTab(id) }, label)));
   showTab(curTab());
-  updateBadge();
 }
 
 // ---------- signing in with a device code ----------
@@ -265,11 +344,7 @@ $("#logout").addEventListener("click", async () => {
 function showTab(tab) {
   state.tab[state.provider] = tab;
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  const dl = tab === "downloads";
-  $("#list-view").classList.toggle("hidden", dl);
-  $("#downloads-view").classList.toggle("hidden", !dl);
-  if (dl) renderJobs();
-  else if (state.lists[tab]) renderList();
+  if (state.lists[tab]) renderList();
   else loadList(false);
 }
 
@@ -320,29 +395,21 @@ $("#filter").addEventListener("input", () => renderList());
 function renderList() {
   const tab = curTab(), L = state.lists[tab] || { items: [], total: 0 };
   const items = L.items;
-  const name = (it) => String(it.name || it.filename || "");
-  const q = $("#filter").value.trim().toLowerCase();
-  const shown = q ? items.filter((it) => name(it).toLowerCase().includes(q)) : items;
+  const shown = items.filter(wanted);
+  const filtering = $("#filter").value.trim() || state.quick.size;
   const more = L.total > items.length;
   const emptyText = tab.startsWith("rd-") ? "Nothing here yet. Add torrents on real-debrid.com, then press Refresh." :
     tab === "pm-transfers" ? "Nothing here yet. Add downloads on premiumize.me, then press Refresh." :
     tab === "pm-cloud" ? "This folder is empty." :
       "Nothing here yet. Add downloads on torbox.app, then press Refresh.";
-  $("#list-status").textContent = items.length ?
-    (shown.length === items.length ? items.length + (more ? " of " + L.total : "") + " item(s)" : shown.length + " of " + items.length) :
-    emptyText;
+  $("#list-status").textContent = !items.length && !(L.folders || []).length ? emptyText :
+    filtering ? shown.length + " of " + items.length + " match" : items.length + (more ? " of " + L.total : "") + " item(s)";
   const render = tab === "rd-torrents" ? renderRdTorrent : tab === "rd-history" ? renderRdHistory :
     tab === "pm-cloud" ? renderPmFolder : tab === "pm-transfers" ? renderPmTransfer : renderItem;
   // Premiumize's cloud is one card for the folder shown; every other list has one card per item.
   $("#items").replaceChildren(...(tab === "pm-cloud" ? [render()] : shown.slice(0, 500).map(render)));
   $("#more").classList.toggle("hidden", !more);
   $("#more").textContent = "Load more (" + (L.total - items.length) + " left)";
-}
-
-function folder() {
-  const f = $("#folder").value.trim().replace(/\/+$/, "");
-  savePref("folder", f);
-  return f;
 }
 
 function dirOf(path) {
@@ -352,15 +419,35 @@ function dirOf(path) {
 }
 function baseOf(path) { return String(path || "").split("/").pop(); }
 
-async function queue(jobs) {
-  const f = folder();
-  if (!f) { toast("Choose a folder first"); return; }
-  let ok = 0, last = "";
-  for (const j of jobs) {
-    try { await api("download", { folder: f, ...j }); ok++; } catch (e) { last = e.message; }
+const isArchive = (name) => /\.(zip|rar|r\d\d|s\d\d)$/i.test(String(name || ""));
+
+// Queues downloads. If they will not fit on the drive, the user picks another folder first (it is remembered).
+async function queue(jobs, extra) {
+  const need = extra || jobs.reduce((sum, j) => sum + (j.size || 0), 0);
+  const archive = jobs.reduce((sum, j) => sum + (isArchive(j.name || j.url) ? j.size || 0 : 0), 0);
+  let why = "";
+  if (need > 0) {
+    try {
+      const r = await api("space?folder=" + encodeURIComponent(folder()) + "&need=" + need + "&archive=" + archive);
+      if (!r.fits) why = "Not enough space in " + folder() + ": needs " + size(r.need) + ", " + size(r.free) + " free.";
+    } catch (e) { /* the console checks again for each download */ }
   }
-  toast(ok ? "Queued " + ok + " download(s) to " + f + (last ? " (some failed: " + last + ")" : "") : "Not queued: " + last);
+  let ok = 0, last = "", at = 0;
+  for (; !why && at < jobs.length; at++) {
+    try { await api("download", { folder: folder(), ...jobs[at] }); ok++; } catch (e) {
+      if (e.data && e.data.nospace) { why = "In " + folder() + ": " + e.message + "."; break; }
+      last = e.message;
+    }
+  }
   pollJobs();
+  if (why) {
+    const path = await pickFolder(folder(), why + " Choose another folder.");
+    if (path && path !== folder() && await saveSettings({ folder: path })) return queue(jobs.slice(at));
+    toast(ok ? "Queued " + ok + "; the rest did not fit" : "Not queued: there is not enough space");
+    return;
+  }
+  toast(ok ? "Queued " + ok + " download(s) to " + folder() + (last ? " (some failed: " + last + ")" : "") : "Not queued: " + last);
+  loadSettings();
 }
 
 // ---------- installing packages while they download ----------
@@ -398,7 +485,7 @@ function renderItem(it) {
   const files = Array.isArray(it.files) ? it.files : [];
   const key = tab + ":" + it.id, open = state.open.has(key);
   const fileJob = (f, withDir) => ({ kind: tab, id: it.id, file_id: f.id, name: f.short_name || baseOf(f.name),
-    subdir: withDir ? (dirOf(f.name) || it.name) : "" });
+    subdir: withDir ? (dirOf(f.name) || it.name) : "", size: f.size || 0 });
   return itemCard(it.name, [
     el("span", { class: "state " + st.cls }, st.text), el("span", {}, size(it.size)),
     el("span", {}, files.length + " file" + (files.length === 1 ? "" : "s")),
@@ -409,7 +496,7 @@ function renderItem(it) {
     el("button", { class: "small primary", type: "button", disabled: !st.ready || !files.length,
       onclick: () => queue(files.map((f) => fileJob(f, true))) }, files.length > 1 ? "Download all files" : "Download"),
     files.length > 1 ? el("button", { class: "small", type: "button", disabled: !st.ready,
-      onclick: () => queue([{ kind: tab, id: it.id, file_id: "", name: (it.name || "download") + ".zip" }]) }, "As one ZIP") : null,
+      onclick: () => queue([{ kind: tab, id: it.id, file_id: "", name: (it.name || "download") + ".zip", size: it.size || 0 }]) }, "As one ZIP") : null,
     files.length === 1 && isPkg(files[0].name) ? installButton({ kind: tab, id: it.id, file_id: files[0].id },
       files[0].short_name || baseOf(files[0].name), st.ready) : null,
   ], open ? el("ul", { class: "files" }, files.map((f) => el("li", {},
@@ -429,6 +516,7 @@ async function rdInfo(id) {
 function rdJobs(info, files, withDir) {
   const top = info.filename || "download";
   if (!info.paired) return info.links.map((link) => ({ kind: "rd", url: link, name: "", subdir: withDir ? top : "" }));
+  // (unknown sizes: the console checks those when each download starts)
   // Paths may or may not start with the torrent's own folder: add it only when it is missing.
   const inTop = info.files.every((f) => String(f.path).replace(/^\/+/, "").startsWith(top + "/"));
   const dirFor = (f) => {
@@ -437,7 +525,7 @@ function rdJobs(info, files, withDir) {
     return top + (d ? "/" + d : "");
   };
   return files.filter((f) => f.link).map((f) => ({ kind: "rd", url: f.link, name: baseOf(f.path),
-    subdir: withDir ? dirFor(f) : "" }));
+    subdir: withDir ? dirFor(f) : "", size: f.bytes || 0 }));
 }
 
 function renderRdTorrent(t) {
@@ -483,7 +571,7 @@ function renderRdHistory(d) {
     d.generated ? el("span", {}, String(d.generated).slice(0, 10)) : null,
   ], [
     el("button", { class: "small primary", type: "button", disabled: !d.link,
-      onclick: () => queue([{ kind: "rd", url: d.link, name: d.filename || "" }]) }, "Download"),
+      onclick: () => queue([{ kind: "rd", url: d.link, name: d.filename || "", size: d.filesize || 0 }]) }, "Download"),
     isPkg(d.filename) && d.link ? installButton({ kind: "rd", url: d.link }, d.filename) : null,
   ]);
 }
@@ -498,7 +586,7 @@ function openPmFolder(id, name) {
   if (curTab() === "pm-cloud") loadList(false);
 }
 
-function pmFileJob(f, subdir) { return { kind: "pmfile", url: f.id, name: f.name, subdir: subdir || "" }; }
+function pmFileJob(f, subdir) { return { kind: "pmfile", url: f.id, name: f.name, subdir: subdir || "", size: f.size || 0 }; }
 
 function pmFileRow(f, subdir) {
   return el("li", {},
@@ -509,7 +597,7 @@ function pmFileRow(f, subdir) {
 
 function renderPmFolder() {
   const L = state.lists["pm-cloud"] || { items: [], folders: [] };
-  const files = L.items, folders = L.folders || [];
+  const files = L.items.filter(wanted), folders = (L.folders || []).filter(wanted);
   const chain = state.pmPath.map((c) => c.name).filter(Boolean);
   const up = () => openPmFolder(state.pmPath.length > 1 ? state.pmPath[state.pmPath.length - 2].id : "", "");
   return itemCard(chain.length ? chain[chain.length - 1] : "Cloud", [
@@ -569,12 +657,14 @@ async function queueViaPremiumize(u) {
   const content = r.content || [];
   if (!content.length) { toast("Premiumize found nothing to download in this link"); return; }
   await queue(content.map((c, i) => ({ kind: "pm", url: u, file_id: i, name: baseOf(c.path),
-    subdir: content.length > 1 ? dirOf(c.path) : "" })));
+    subdir: content.length > 1 ? dirOf(c.path) : "", size: +c.size || 0 })));
   $("#url").value = "";
 }
 
+const BUSY = ["queued", "starting", "downloading", "unpacking", "moving"];
+
 function updateBadge() {
-  const active = state.jobs.filter((j) => ["queued", "starting", "downloading"].includes(j.state)).length +
+  const active = state.jobs.filter((j) => BUSY.includes(j.state)).length +
     state.installs.filter((s) => ["starting", "installing"].includes(s.install)).length;
   const badge = $("#badge");
   if (badge) { badge.textContent = active; badge.classList.toggle("hidden", !active); }
@@ -588,14 +678,55 @@ async function pollJobs() {
     const [r, st] = await Promise.all([api("jobs"), api("streams").catch(() => ({ streams: [] }))]);
     state.jobs = r.jobs;
     state.installs = (st.streams || []).filter((s) => s.install); // speed: measured on the console
-    $("#connections").value = String(r.connections);
-    $("#parallel").value = String(r.parallel);
-    if (!$("#connections").value) $("#connections").append(el("option", {}, String(r.connections))), $("#connections").value = String(r.connections);
+    promptFor(r.jobs);
   } catch (e) { /* offline: retry below */ }
   const active = updateBadge();
-  if (curTab() === "downloads") renderJobs();
-  state.pollTimer = setTimeout(pollJobs, curTab() === "downloads" || active ? 1000 : 5000);
+  if (state.view === "downloads") renderJobs();
+  state.pollTimer = setTimeout(pollJobs, state.view === "downloads" || active ? 1000 : 5000);
 }
+
+// A download that has just failed for want of room or of a password asks for it by itself, once. Ones that were
+// already waiting when the page opened only show their button.
+function promptFor(jobs) {
+  const stuck = jobs.filter((j) => j.state === "failed" && (j.nospace || j.needpass));
+  const key = (j) => j.id + (j.nospace ? ":space" : ":password:" + j.err);
+  if (!state.asked) { state.asked = new Set(stuck.map(key)); return; }
+  for (const j of stuck) {
+    if (state.asked.has(key(j)) || !$("#picker").classList.contains("hidden") || !$("#password-modal").classList.contains("hidden")) continue;
+    state.asked.add(key(j));
+    if (j.nospace) moveJob(j); else askPassword(j);
+  }
+}
+
+async function moveJob(j) {
+  const path = await pickFolder(folder(), j.name + ": " + (j.err || "not enough space") + ". Choose another folder.");
+  if (!path) return;
+  try {
+    await api("jobs/move", { id: j.id, folder: path });
+  } catch (e) { toast(e.message); return; }
+  await saveSettings({ folder: path });
+  toast("Moving to " + path);
+  pollJobs();
+}
+
+let passwordFor = 0;
+function askPassword(j) {
+  passwordFor = j.id;
+  $("#password-why").textContent = j.name + ": " + (j.err || "the archive needs a password");
+  $("#password").value = "";
+  $("#password-modal").classList.remove("hidden");
+  $("#password").focus();
+}
+$("#password-close").addEventListener("click", () => $("#password-modal").classList.add("hidden"));
+$("#password-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const password = $("#password").value;
+  if (!password) return;
+  $("#password-modal").classList.add("hidden");
+  $("#password").value = "";
+  try { await api("jobs/password", { id: passwordFor, password }); } catch (e) { toast(e.message); }
+  pollJobs();
+});
 
 function jobAction(action, id) {
   return api("jobs/" + action, { id }).then(pollJobs).catch((e) => toast(e.message));
@@ -643,8 +774,11 @@ function renderJobs() {
   $("#jobs").replaceChildren(...installs.map(renderInstall), ...jobs.map((j) => {
     const pct = j.total > 0 ? Math.min(100, (j.done / j.total) * 100) : 0;
     const running = j.state === "downloading";
+    const post = j.state === "unpacking" || j.state === "moving";
+    const postPct = j.x_total > 0 ? Math.min(100, (j.x_done / j.x_total) * 100) : 0;
     const parts = [];
-    if (j.total > 0) parts.push(size(j.done) + " of " + size(j.total) + " (" + pct.toFixed(1) + "%)");
+    if (post) parts.push(j.x_total > 0 ? postPct.toFixed(0) + "%" : "starting");
+    else if (j.total > 0) parts.push(size(j.done) + " of " + size(j.total) + " (" + pct.toFixed(1) + "%)");
     else if (j.done > 0) parts.push(size(j.done));
     if (running && j.speed > 0) parts.push(size(j.speed) + "/s");
     if (running && j.speed > 0 && j.total > 0) parts.push(duration((j.total - j.done) / j.speed) + " left");
@@ -658,20 +792,24 @@ function renderJobs() {
     if (running && j.cdn) parts.push(j.cdn + (j.http_ver ? " HTTP/" + j.http_ver : ""));
     if (running && j.rcvbuf > 0) parts.push("rcvbuf " + Math.round(j.rcvbuf / 1024) + " KiB");
     if (running && j.usb_mode) parts.push("USB sequential");
-    const canPause = ["queued", "starting", "downloading"].includes(j.state);
-    const canResume = ["paused", "failed", "cancelled"].includes(j.state);
-    const canCancel = ["queued", "starting", "downloading", "paused", "failed"].includes(j.state);
+    const canPause = BUSY.includes(j.state);
+    const canResume = ["paused", "failed", "cancelled"].includes(j.state) && !j.needpass; // that one asks for the password
+    const canCancel = canPause || j.state === "paused" || j.state === "failed";
     return el("div", { class: "item job " + j.state },
       el("div", { class: "item-name" }, j.name),
       el("div", { class: "meta" },
         el("span", { class: "state " + (j.state === "done" ? "ready" : j.state === "failed" ? "bad" : "busy") }, j.state),
         parts.length ? el("span", {}, parts.join(" · ")) : null),
-      el("div", { class: "bar" + (running && j.total <= 0 ? " indet" : "") }, el("div", { style: "width:" + (j.state === "done" ? 100 : pct) + "%" })),
+      el("div", { class: "bar" + (running && j.total <= 0 ? " indet" : "") },
+        el("div", { style: "width:" + (j.state === "done" ? 100 : post ? postPct : pct) + "%" })),
       el("div", { class: "meta" }, el("code", {}, j.path)),
       j.err ? el("div", { class: "error small" }, j.err) : null,
       j.note ? el("div", { class: "muted small" }, j.note) : null,
       el("div", { class: "actions" },
-        canPause ? el("button", { class: "small", type: "button", onclick: () => jobAction("pause", j.id) }, "Pause") : null,
+        j.state === "failed" && j.needpass ? el("button", { class: "small primary", type: "button", onclick: () => askPassword(j) }, "Enter password") : null,
+        (j.state === "failed" && j.nospace) || j.state === "paused" ? el("button", { class: "small" + (j.nospace ? " primary" : ""), type: "button",
+          onclick: () => moveJob(j) }, "Choose another folder") : null,
+        canPause && !post ? el("button", { class: "small", type: "button", onclick: () => jobAction("pause", j.id) }, "Pause") : null,
         canResume ? el("button", { class: "small primary", type: "button", onclick: () => jobAction("resume", j.id) }, j.state === "failed" ? "Retry (resume)" : "Resume") : null,
         canCancel ? el("button", { class: "small danger", type: "button", onclick: () => {
           if (confirm("Cancel and delete the partial file?")) jobAction("cancel", j.id);
@@ -700,10 +838,6 @@ $("#logs-btn").addEventListener("click", () => { $("#logs-modal").classList.remo
 $("#logs-refresh").addEventListener("click", loadLogs);
 $("#logs-close").addEventListener("click", () => $("#logs-modal").classList.add("hidden"));
 $("#logs-modal").addEventListener("click", (ev) => { if (ev.target.id === "logs-modal") $("#logs-modal").classList.add("hidden"); });
-for (const id of ["#connections", "#parallel"]) {
-  $(id).addEventListener("change", () => api("settings", { connections: $("#connections").value, parallel: $("#parallel").value })
-    .then(() => toast("Saved (applies to downloads that start from now)")).catch((e) => toast(e.message)));
-}
 $("#url-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const u = $("#url").value.trim();
@@ -714,16 +848,24 @@ $("#url-form").addEventListener("submit", (ev) => {
 });
 
 // ---------- folder picker ----------
-const picker = { path: "" };
-$("#browse").addEventListener("click", () => openPicker($("#folder").value.trim() || state.status.default_folder));
-$("#picker-close").addEventListener("click", () => $("#picker").classList.add("hidden"));
-$("#picker").addEventListener("click", (ev) => { if (ev.target.id === "picker") $("#picker").classList.add("hidden"); });
-$("#picker-up").addEventListener("click", () => picker.parent && browse(picker.parent));
-$("#picker-use").addEventListener("click", () => {
-  if (!picker.path) return;
-  $("#folder").value = picker.path; folder();
+const picker = { path: "", done: null };
+// Resolves with the chosen folder, or null when closed. why: what made the page ask.
+function pickFolder(start, why) {
+  closePicker(null);
+  $("#picker-why").textContent = why || "";
+  openPicker(start || folder());
+  return new Promise((resolve) => { picker.done = resolve; });
+}
+function closePicker(path) {
   $("#picker").classList.add("hidden");
-});
+  const done = picker.done;
+  picker.done = null;
+  if (done) done(path);
+}
+$("#picker-close").addEventListener("click", () => closePicker(null));
+$("#picker").addEventListener("click", (ev) => { if (ev.target.id === "picker") closePicker(null); });
+$("#picker-up").addEventListener("click", () => picker.parent && browse(picker.parent));
+$("#picker-use").addEventListener("click", () => picker.path && closePicker(picker.path));
 $("#picker-new").addEventListener("click", async () => {
   if (!picker.path) return;
   const name = prompt("New folder name in " + picker.path);

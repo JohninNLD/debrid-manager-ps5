@@ -12,6 +12,8 @@
 #   PS5_HOMEBREW     libcurl/OpenSSL for the payload (default $PS5_PAYLOAD_SDK/target/user/homebrew)
 #   CA_BUNDLE        CA certificates to embed       (default /etc/ssl/certs/ca-certificates.crt, else /etc/ssl/cert.pem)
 #   HOST_CURL        libcurl prefix for the host build (default: linuxbrew's or Homebrew's, else the system's)
+#   HOST_ARCHIVE     libarchive prefix for the host build (same defaults)
+#   HOST_OPENSSL     OpenSSL prefix for the host build (same defaults)
 #   PREMIUMIZE_CLIENT_ID   this app's Premiumize OAuth client ID for its sign-in (else PREMIUMIZE_CLIENT_ID in
 #                    ../PS5VR/.env); only the client ID is used
 set -euo pipefail
@@ -38,7 +40,7 @@ if [[ -z $pm_id && -f $here/../PS5VR/.env ]]; then
 fi
 pm_define=(-DPM_CLIENT_ID="\"$pm_id\"")
 [[ -n $pm_id ]] || echo "warning: no Premiumize client ID (PREMIUMIZE_CLIENT_ID or ../PS5VR/.env): Premiumize cannot be signed in to" >&2
-srcs=("$here"/src/*.c)
+srcs=("$here"/src/*.c) # and src/rar.cpp, built with the C++ compiler
 warn=(-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-format-truncation -Wno-unknown-warning-option)
 
 gen_assets() {
@@ -59,9 +61,33 @@ build_host() {
         cflags+=(-I"$curl/include")
         ldflags=(-L"$curl/lib" -Wl,-rpath,"$curl/lib" -lcurl -lpthread)
     fi
+    local la=${HOST_ARCHIVE:-}
+    for candidate in /home/linuxbrew/.linuxbrew/opt/libarchive /opt/homebrew/opt/libarchive /usr/local/opt/libarchive; do
+        [[ -n $la || ! -d $candidate ]] || la=$candidate
+    done
+    if [[ -n $la ]]; then
+        cflags+=(-I"$la/include")
+        ldflags+=(-L"$la/lib" -Wl,-rpath,"$la/lib")
+    fi
+    local ssl=${HOST_OPENSSL:-}
+    for candidate in /home/linuxbrew/.linuxbrew/opt/openssl@3 /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3; do
+        [[ -n $ssl || ! -d $candidate ]] || ssl=$candidate
+    done
+    if [[ -n $ssl ]]; then
+        cflags+=(-I"$ssl/include")
+        ldflags+=(-L"$ssl/lib" -Wl,-rpath,"$ssl/lib")
+    fi
     mkdir -p "$out/host"
-    cc -O2 -g "${warn[@]}" "${pm_define[@]}" -I"$here/src" "${cflags[@]}" "${srcs[@]}" "$out/gen/assets.c" \
-        "${ldflags[@]}" -o "$out/host/debrid-manager"
+    # RAR support: src/rar.cpp and third_party/unrar are C++
+    bash "$here/tools/build_unrar.sh" "$out/unrar-host" c++ ar
+    c++ -O2 -g -std=c++17 -Wall -Wextra -c "$here/src/rar.cpp" -o "$out/host/rar.o"
+    local objs=() src obj
+    for src in "${srcs[@]}" "$out/gen/assets.c"; do
+        obj=$out/host/$(basename "$src" .c).o
+        cc -O2 -g "${warn[@]}" "${pm_define[@]}" -I"$here/src" "${cflags[@]}" -c "$src" -o "$obj"
+        objs+=("$obj")
+    done
+    c++ "${objs[@]}" "$out/host/rar.o" "$out/unrar-host/libunrar.a" "${ldflags[@]}" -larchive -lcrypto -lz -o "$out/host/debrid-manager"
     echo "host: $out/host/debrid-manager"
 }
 
@@ -72,8 +98,25 @@ build_payload() {
     for llvm in /opt/homebrew/opt/llvm@18/bin /usr/local/opt/llvm@18/bin; do
         if [[ -d $llvm ]]; then ppath="$llvm:$ppath"; break; fi
     done
-    PATH=$ppath PS5_PAYLOAD_SDK=$sdk "$sdk/bin/prospero-clang" -O2 "${warn[@]}" "${pm_define[@]}" -DCURL_STATICLIB -I"$here/src" -I"$hb/include" \
-        "${srcs[@]}" "$out/gen/assets.c" -L"$hb/lib" -lcurl -lpsl -lssl -lcrypto -lzstd -lz -lpthread \
+    # RAR support is C++ (src/rar.cpp, third_party/unrar); zip is the SDK's prebuilt libarchive.
+    local llvm_ar
+    llvm_ar=$(PATH=$ppath command -v llvm-ar)
+    # The console's CPU is fixed (AMD Zen 2: AES, AVX2), and the SDK has no runtime CPU detection to link.
+    PATH=$ppath PS5_PAYLOAD_SDK=$sdk bash "$here/tools/build_unrar.sh" "$out/unrar-ps5" "$sdk/bin/prospero-clang++" "$llvm_ar" \
+        '-D__builtin_cpu_supports(x)=1' -march=znver2
+    mkdir -p "$out/obj-ps5"
+    PATH=$ppath PS5_PAYLOAD_SDK=$sdk "$sdk/bin/prospero-clang++" -O2 -std=c++17 -Wall -Wextra -c "$here/src/rar.cpp" \
+        -o "$out/obj-ps5/rar.o"
+    local objs=() src obj
+    for src in "${srcs[@]}" "$out/gen/assets.c"; do
+        obj=$out/obj-ps5/$(basename "$src" .c).o
+        PATH=$ppath PS5_PAYLOAD_SDK=$sdk "$sdk/bin/prospero-clang" -O2 "${warn[@]}" "${pm_define[@]}" -DCURL_STATICLIB \
+            -I"$here/src" -I"$hb/include" -c "$src" -o "$obj"
+        objs+=("$obj")
+    done
+    PATH=$ppath PS5_PAYLOAD_SDK=$sdk "$sdk/bin/prospero-clang++" "${objs[@]}" "$out/obj-ps5/rar.o" \
+        "$out/unrar-ps5/libunrar.a" -L"$hb/lib" -larchive -lcurl -lpsl -lssl -lcrypto -llzma -lzstd -lbz2 -lz \
+        -liconv -lpthread \
         -Wl,--no-as-needed -lSceNetCtl -lSceUserService -lSceSystemService -lSceAppInstUtil -Wl,--as-needed \
         -o "$out/debrid-manager.elf"
     PATH=$ppath "$sdk/bin/llvm-strip" --strip-debug "$out/debrid-manager.elf" 2>/dev/null || true

@@ -57,6 +57,7 @@ async function requestsMade(loggedIn, justSignedIn) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "web", "app.js"), "utf8"), context);
   await new Promise((r) => setTimeout(r, 500));
   timers.forEach(clearTimeout);
+  asked.page = context; // the script's own functions, to test them
   return asked;
 }
 
@@ -66,12 +67,30 @@ async function requestsMade(loggedIn, justSignedIn) {
     const asked = await requestsMade(loggedIn);
     const once = (asked.status || 0) === 1 && (asked.list || 0) <= 1 && (asked.signin || 0) <= 1;
     console.log((once ? "ok   " : "FAIL ") + "an open page asks once (" + (loggedIn ? "signed in" : "signed out") + "): " +
-      JSON.stringify(asked));
+      JSON.stringify({ ...asked, page: undefined }));
     failed += once ? 0 : 1;
   }
   const asked = await requestsMade(false, true);
   const reloaded = asked.status === 2 && asked.list === 1;
-  console.log((reloaded ? "ok   " : "FAIL ") + "a finished sign-in reloads the page once: " + JSON.stringify(asked));
+  console.log((reloaded ? "ok   " : "FAIL ") + "a finished sign-in reloads the page once: " + JSON.stringify({ ...asked, page: undefined }));
   failed += reloaded ? 0 : 1;
+  const names = [
+    "Astro.Bot.PS5-DUPLEX", "Game [PPSA38500] [v01.002].pkg", "Old Game CUSA01234", "Racer PS4 FPKG", "Tool.ps4.pkg",
+    "Movie.2024.1080p", "EPS4 episode", "pkgsrc-notes.txt",
+  ];
+  const pick = (on) => names.filter((n) => asked.page.matchesQuick(n, new Set(on))).join("|");
+  const cases = [
+    [[], names],
+    [["ps5"], [names[0], names[1]]],
+    [["ps4"], [names[2], names[3], names[4]]],
+    [["ps4", "ps5"], names.slice(0, 5)],
+    [["fpkg"], [names[1], names[3], names[4]]],
+    [["ps4", "fpkg"], [names[3], names[4]]],
+  ];
+  for (const [on, want] of cases) {
+    const right = pick(on) === want.join("|");
+    console.log((right ? "ok   " : "FAIL ") + "quick filters [" + on + "]" + (right ? "" : ": " + pick(on)));
+    failed += right ? 0 : 1;
+  }
   process.exit(failed ? 1 : 0);
 })();

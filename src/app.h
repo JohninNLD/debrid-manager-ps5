@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define APP_NAME "Debrid Manager" // shown in the page, the notifications and the home-screen tile
-#define APP_VERSION "1.3.0"
+#define APP_VERSION "1.4.0"
 #define APP_TITLE_ID "PPSA97630"
 #define APP_REPO "JohninNLD/debrid-manager-ps5" // GitHub repository whose releases the update check reads
 #define APP_PORT 8089
@@ -192,17 +192,43 @@ int writer_disk_error(writer *w);
 void writer_stats(writer *w, int64_t *written, size_t *buffered, unsigned *write_max_ms, uint64_t *write_calls);
 int writer_finish(writer *w, int do_fsync);
 
+// ---- disk space (platform.c) ----
+long long plat_free_space(const char *path); // free bytes where path is, or would be; -1 = cannot tell
+
+// ---- unpacking archives (extract.c) ----
+// A zip or rar, or one part of a split rar? key then says which set it belongs to (same folder and key).
+int arc_kind(const char *name, char *key, size_t len);
+typedef struct {
+    void (*progress)(void *ctx, long long done, long long total); // bytes of the archive read
+    int (*stop)(void *ctx);                                       // 1 = give up
+    void *ctx;
+} arc_cb;
+// PASSWORD: one is needed, or is wrong. MISSING: not all parts of the set are there (yet).
+enum { ARC_OK, ARC_FAILED, ARC_NOSPACE, ARC_STOPPED, ARC_PASSWORD, ARC_MISSING };
+// Unpacks the set key found in dir into dir, with the archives inside it. ARC_OK with a message in err means it
+// was unpacked but something inside could not be: the downloaded archive is then kept.
+int arc_unpack(const char *dir, const char *key, const char *password, int delete_after, const arc_cb *cb,
+               char *err, size_t errlen);
+
 // ---- downloads (dl.c) ----
 void dl_init(int workers);
 // kind: "torrents", "webdl", "usenet", "url", "rd" (a Real-Debrid hoster link), "pm" (a hoster link Premiumize
 // downloads directly: file_id = which entry of its answer, -1 = the first) or "pmfile" (a file in the Premiumize
 // cloud: url = its id). Returns the job id or -1 (err set).
 int dl_add(const char *kind, long long item_id, long long file_id, const char *url, const char *folder,
-           const char *subdir, const char *name, char *err, size_t errlen);
+           const char *subdir, const char *name, long long size, long long *need, long long *left, char *err,
+           size_t errlen); // size > 0: refused (-2, need and left set) when it cannot fit in folder
+// A waiting, paused or failed job goes to another folder, with what it has downloaded. -2 = it will not fit.
+int dl_move(int id, const char *folder, char *err, size_t errlen);
+int dl_password(int id, const char *password); // for a job whose archive needs one: unpacks again
+void dl_settings_json(sbuf *out);
+void dl_space_json(sbuf *out, const char *folder, long long need, long long archive);
+void dl_default_folder(char *out, size_t len);
 void dl_jobs_json(sbuf *out);
 int dl_cancel(int id);
 int dl_pause(int id);
-void dl_settings(int parallel, int connections);
+// -1 (or NULL) leaves a setting as it is.
+void dl_settings(const char *folder, int unpack, int delete_after, int parallel, int connections);
 int dl_retry(int id);
 int dl_remove(int id);
 void dl_clear_finished(void);

@@ -71,7 +71,9 @@ static void route_status(http_req *r) {
     sb_init(&b);
     sb_printf(&b, "{\"ok\":true,\"app\":\"" APP_NAME "\",\"version\":\"%s\",\"mode\":\"%s\",\"ip\":\"%s\",\"port\":%d,\"default_folder\":",
               APP_VERSION, plat_mode(), ip, httpd_port());
-    sb_json_str(&b, plat_default_folder());
+    char folder[1024];
+    dl_default_folder(folder, sizeof folder);
+    sb_json_str(&b, folder);
     sb_puts(&b, ",\"providers\":{");
     for (int p = 0; p < PROV_COUNT; p++) {
         sb_printf(&b, "%s\"%s\":{\"title\":\"%s\",\"logged_in\":%s,\"sign_in_available\":%s,\"key_file\":", p ? "," : "",
@@ -448,8 +450,21 @@ static void route_download(http_req *r) {
     size_t n = strlen(folder);
     while (n > 1 && folder[n - 1] == '/') folder[--n] = 0;
     long long fid = file_id[0] ? atoll(file_id) : -1;
-    int jid = dl_add(kind, atoll(id), fid, url, folder, subdir, name, err, sizeof err);
+    char size[32] = "";
+    form_get(r->body, "size", size, sizeof size);
+    long long need = 0, left = 0;
+    int jid = dl_add(kind, atoll(id), fid, url, folder, subdir, name, atoll(size), &need, &left, err, sizeof err);
     free(url);
+    if (jid == -2) {
+        sbuf b;
+        sb_init(&b);
+        sb_puts(&b, "{\"ok\":false,\"nospace\":true,\"error\":");
+        sb_json_str(&b, err);
+        sb_printf(&b, ",\"need\":%lld,\"free\":%lld}", need, left);
+        http_send_json(r->fd, 507, &b);
+        sb_free(&b);
+        return;
+    }
     if (jid < 0) {
         json_err(r->fd, 400, err);
         return;
@@ -478,7 +493,19 @@ static void route_job_action(http_req *r, const char *action) {
     else if (!strcmp(action, "resume")) rc = dl_retry(jid);
     else if (!strcmp(action, "remove")) rc = dl_remove(jid);
     else if (!strcmp(action, "clear")) dl_clear_finished();
-    else {
+    else if (!strcmp(action, "password")) {
+        char password[256] = "";
+        form_get(r->body, "password", password, sizeof password);
+        rc = password[0] ? dl_password(jid, password) : -1;
+        memset(password, 0, sizeof password);
+    } else if (!strcmp(action, "move")) {
+        char folder[1024] = "", err[300] = "";
+        form_get(r->body, "folder", folder, sizeof folder);
+        rc = dl_move(jid, folder, err, sizeof err);
+        if (rc) json_err(r->fd, rc == -2 ? 507 : 409, err);
+        else json_ok(r->fd);
+        return;
+    } else {
         json_err(r->fd, 404, "unknown action");
         return;
     }
@@ -486,12 +513,45 @@ static void route_job_action(http_req *r, const char *action) {
     else json_ok(r->fd);
 }
 
+static void send_settings(int fd) {
+    sbuf b;
+    sb_init(&b);
+    dl_settings_json(&b);
+    http_send_json(fd, 200, &b);
+    sb_free(&b);
+}
+
+// A form field as a number; -1 when it is not there.
+static int form_int(const char *body, const char *name) {
+    char v[16] = "";
+    return form_get(body, name, v, sizeof v) && v[0] ? atoi(v) : -1;
+}
+
 static void route_settings(http_req *r) {
-    char par[8], con[8];
-    const char *hp = form_get(r->body, "parallel", par, sizeof par);
-    const char *hc = form_get(r->body, "connections", con, sizeof con);
-    dl_settings(hp && par[0] ? atoi(par) : -1, hc && con[0] ? atoi(con) : -1);
-    route_jobs(r);
+    char folder[1024] = "";
+    if (form_get(r->body, "folder", folder, sizeof folder) && !plat_path_allowed(folder)) {
+        json_err(r->fd, 403, "folder not allowed (use /data/... or a USB drive /mnt/usbN/...)");
+        return;
+    }
+    dl_settings(folder, form_int(r->body, "unpack"), form_int(r->body, "delete"), form_int(r->body, "parallel"),
+                form_int(r->body, "connections"));
+    send_settings(r->fd);
+}
+
+static void route_space(http_req *r) {
+    char folder[1024] = "", need[32] = "", archive[32] = "";
+    form_get(r->query, "folder", folder, sizeof folder);
+    form_get(r->query, "need", need, sizeof need);
+    form_get(r->query, "archive", archive, sizeof archive);
+    if (!plat_path_allowed(folder)) {
+        json_err(r->fd, 403, "this folder is outside /data and the USB drives");
+        return;
+    }
+    sbuf b;
+    sb_init(&b);
+    dl_space_json(&b, folder, atoll(need), atoll(archive));
+    http_send_json(r->fd, 200, &b);
+    sb_free(&b);
 }
 
 static void route_log(http_req *r) {
@@ -604,6 +664,8 @@ void api_handle(http_req *r) {
     else if (get && !strcmp(p, "update")) route_update(r);
     else if (get && !strcmp(p, "dirs")) route_dirs(r);
     else if (get && !strcmp(p, "jobs")) route_jobs(r);
+    else if (get && !strcmp(p, "settings")) send_settings(r->fd);
+    else if (get && !strcmp(p, "space")) route_space(r);
     else if (get && !strcmp(p, "log")) route_log(r);
     else if (get && !strcmp(p, "sha256")) route_sha256(r);
     else if (get && !strcmp(p, "speedtest")) route_speedtest(r);

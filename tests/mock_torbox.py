@@ -30,12 +30,13 @@ Files: /files/<size>[?norange=1][&drop=<bytes>][&rate=<bytes/s>] serve <size> by
   rate: throttle each connection;  maxconn: answer 429 beyond that many parallel connections.
 """
 import json
+import os
 import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 KEY = "test-key-0000"
 PATTERN = bytes(i % 251 for i in range(251 * 4096))
@@ -421,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path.startswith("/local/"):
+            return self.serve_local(unquote(u.path[len("/local/"):]))
         if u.path.startswith("/files/"):
             return self.serve_file(u.path, q)
         if u.path.startswith("/rest/1.0/"):
@@ -521,6 +524,23 @@ class Handler(BaseHTTPRequestHandler):
                     extra += "&drop=%d&http400_after=%d" % (2 * MIB, 4 * MIB)
         return self.send_json(200, {"success": True, "error": None, "detail": "ok",
                                     "data": "%s/files/%d?x=1%s" % (host, size, extra)})
+
+    def serve_local(self, name):
+        """A real file from $MOCK_DIR (archives for the unpack tests), with Range support."""
+        with open(os.path.join(os.environ["MOCK_DIR"], os.path.basename(name)), "rb") as f:
+            data = f.read()
+        start, end, code = 0, len(data) - 1, 200
+        m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range") or "")
+        if m:
+            start = int(m.group(1) or 0)
+            end = min(int(m.group(2)) if m.group(2) else len(data) - 1, len(data) - 1)
+            code = 206
+        self.send_response(code)
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, len(data)))
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        self.wfile.write(data[start : end + 1])
 
     def serve_file(self, path, q):
         limit = int(q.get("maxconn", 0))

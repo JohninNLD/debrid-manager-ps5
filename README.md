@@ -74,6 +74,21 @@ opening it.
   state of its downloads and stops, and the new one continues them. In a process list such as Payload Manager's,
   the server shows as `DebridManager.elf`.
 
+## Downloads, unpacking and disk space
+
+- **Downloads** and **Settings** have their own tabs beside the three services. The download folder is one setting,
+  saved on the console.
+- **Quick filters**: the **PS4**, **PS5** and **FPKG** buttons narrow any list by release name, title ID
+  (`CUSA…` / `PPSA…`) and file names.
+- **Unpacking** (on by default): a downloaded zip or rar is unpacked, along with archives inside it (up to three
+  levels further down), and the archives are removed once everything came out. Split RAR sets are unpacked when all
+  their parts have arrived. Files inside nested archives end up beside the download. Nothing is overwritten.
+- **Passwords**: a locked archive stays as it is and the page asks for the password. It is kept in memory only.
+  RAR passwords of every kind work, as do both kinds of zip encryption (classic and AES).
+- **Disk space**: a download that will not fit is refused when you queue it, or when it starts if its size was not
+  known, and the page asks for another folder. A download that is half done moves there with what it has. An archive
+  needs about twice its size free while it is unpacked.
+
 ## Install
 
 Send `debrid-manager.elf` to the console with your payload sender, or:
@@ -123,15 +138,15 @@ service's key only.
 
 *Show files* lists a torrent's, a transfer's or a folder's files. *Refresh* reloads.
 
-1. Set *Save to* (default `/data/debrid-downloads`) or press *Browse* to pick or create a folder (`/data/...` and
-   USB drives `/mnt/usbN`, `/mnt/extN`). The folder is remembered by your browser.
+1. *Save to* shows the download folder (default `/data/debrid-downloads`) and the space free there. *Change* picks or
+   creates another (`/data/...` and USB or extended drives `/mnt/usbN`, `/mnt/extN`); it is saved on the console.
 2. *Download* one file, *Download all files* (into `<folder>/<item name>/...`), or *As one ZIP*.
 3. *Downloads* shows the queue: progress, speed, time left and the connections in use, with *Pause*, *Resume*,
-   *Cancel* and *Retry*. *Connections per file* (*Auto*, or 1 to 32) and *Files at a time* apply to downloads that
+   *Cancel* and *Retry*. *Connections per file* (*Auto*, or 1 to 32) and *Files at a time*, on the *Settings* tab, apply to downloads that
    start from then on.
 4. Close the page whenever you like. The downloads carry on.
 
-The link box downloads any direct `http(s)://` URL, or a hoster link through Real-Debrid ("unrestrict with
+The link box on the *Downloads* tab downloads any direct `http(s)://` URL, or a hoster link through Real-Debrid ("unrestrict with
 Real-Debrid") or Premiumize ("download through Premiumize").
 
 ## Services in detail
@@ -239,7 +254,7 @@ The PS5 toolchains are used in place, not copied into this repository. By defaul
 
 - `deps/ps5-sdk-full`: payload SDK with libcurl 8 and OpenSSL 3 (for the server payload). Another PS5 payload SDK
   that has libcurl works too: set `PS5_PAYLOAD_SDK` to its folder.
-- python3, clang/gcc, and for the host build libcurl (`HOST_CURL`).
+- python3, clang/gcc with C++, and for the host build libcurl (`HOST_CURL`) and libarchive (`HOST_ARCHIVE`).
 - **Premiumize's sign-in needs this app's Premiumize OAuth client ID**: `PREMIUMIZE_CLIENT_ID` in the environment,
   or else `PREMIUMIZE_CLIENT_ID` in `../PS5VR/.env`. Only the client ID is read and compiled in, never the client
   secret, and it is not part of this repository. Without it the build warns and Premiumize cannot be signed in to;
@@ -251,6 +266,7 @@ The PS5 toolchains are used in place, not copied into this repository. By defaul
 ./build.sh package   # zip with payload and README          -> build/debrid-manager-<version>.zip
 ./build.sh all
 tests/test_host.sh   # end-to-end test of the PC build against tests/mock_torbox.py
+tests/test_unpack.sh # unpacking, on real zip and rar files
 ```
 
 The host build and the tests also run on macOS (with Homebrew's bash). The web UI (`web/`) and the CA certificates
@@ -288,6 +304,8 @@ src/platform.c   PS5 payload / PC differences (paths, notifications, the console
 src/update.c     update check
 web/             the page: plain HTML, CSS and JavaScript, no external resources; qrcodegen.js draws the QR code
 src/tile.c       installs the home-screen app that opens the page
+src/extract.c    unpacks downloaded archives (zip: the SDK's libarchive, or src/aeszip.c for AES; rar: src/rar.cpp with UnRAR)
+third_party/unrar  UnRAR source from RARLAB, unmodified; its licence is third_party/unrar/license.txt
 ```
 
 APIs used:
@@ -300,6 +318,11 @@ APIs used:
 - GitHub: the latest release of this repository (update check).
 
 ## Credits and license
+
+RAR archives are read with [UnRAR](https://www.rarlab.com/rar_add.htm) by Alexander Roshal: UnRAR source code may be
+used in any software to handle RAR archives without limitations free of charge, but cannot be used to develop RAR
+(WinRAR) compatible archiver and to re-create RAR compression algorithm, which is proprietary. Some RAR test files in
+`tests/fixtures` come from libarchive (BSD) and SharpCompress (MIT).
 
 Debrid Manager is based on [torbox-ps5](https://github.com/roieeedouek/torbox-ps5). The download engine of its
 version 1.1 (curl_multi, the disk writer thread, connection control, link refresh, USB in-order mode) was written

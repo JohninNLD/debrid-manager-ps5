@@ -5,6 +5,9 @@
 // A job writes <folder>/<name>.part; a multi-connection job also keeps <name>.part.state (the segment table),
 // so a paused, failed or interrupted job (even across restarts) resumes where it stopped. Finished: renamed
 // to <name>. TorBox/Real-Debrid links are requested when the job starts (and again after an error), never stored.
+//
+// A finished zip or rar is then unpacked (extract.c) by a second thread, so the next download is not held up. A
+// download is only started when it fits on its drive, and one that does not can be moved to another drive.
 #include "app.h"
 
 #include <curl/curl.h>
@@ -19,8 +22,14 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { J_QUEUED, J_STARTING, J_RUNNING, J_DONE, J_FAILED, J_PAUSED, J_CANCELLED };
-static const char *state_names[] = {"queued", "starting", "downloading", "done", "failed", "paused", "cancelled"};
+// The numbers are saved in queue.tsv: new states go at the end.
+enum { J_QUEUED, J_STARTING, J_RUNNING, J_DONE, J_FAILED, J_PAUSED, J_CANCELLED, J_UNPACKING, J_MOVING };
+static const char *state_names[] = {"queued", "starting", "downloading", "done", "failed", "paused", "cancelled",
+                                    "unpacking", "moving"};
+// Why a failed job needs the user.
+#define F_NOSPACE 1  // it does not fit on its drive: another folder
+#define F_PASSWORD 2 // the archive needs a password
+#define SPACE_RESERVE (256ll * 1024 * 1024) // left free on a drive
 
 #define MAX_JOBS 1000
 // Connections per file. On the console TorBox gave ~52 MB/s with 8 and ~100 MB/s with 16, so Auto stops at 16
@@ -53,12 +62,19 @@ typedef struct job {
     long last_code;
     char http_ver[8], cdn[128];
     char err[300], note[160];
+    int flags;       // F_*
+    char *password;  // for its archive: in memory only, never saved or logged
+    char *move_to;   // state "moving": the folder it is going to
+    int64_t x_done, x_total; // unpacking or moving
 } job;
 
 static job *g_jobs[MAX_JOBS];
 static int g_njobs, g_next_id = 1, g_running;
 static int g_parallel = 1, g_connections = 0; // 0 = Auto (up to AUTO_CONNS, adapted by AIMD)
 static volatile int g_quit;
+static char g_folder[1024]; // where downloads go unless another folder is chosen
+static int g_unpack = 1, g_delete = 1; // unpack zip and rar after downloading; then remove them
+static int g_posting; // the unpack-and-move thread is working
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 
@@ -70,6 +86,72 @@ static int test_env_int(const char *name, int def) {
     const char *v = getenv(name);
     return v && *v && atoi(v) > 0 ? atoi(v) : def;
 #endif
+}
+
+static int busy(const job *j) {
+    return j->state == J_QUEUED || j->state == J_STARTING || j->state == J_RUNNING || j->state == J_UNPACKING ||
+           j->state == J_MOVING;
+}
+
+// ---------- disk space ----------
+
+static dev_t device_of(const char *path) {
+    char p[1900];
+    snprintf(p, sizeof p, "%s", path);
+#ifndef __PROSPERO__
+    const char *other = getenv("DEBRID_TEST_OTHER_DRIVE"); // tests: pretend this folder is another drive
+    if (other && !strncmp(path, other, strlen(other))) return (dev_t)1;
+#endif
+    struct stat st;
+    while (stat(p, &st) != 0) {
+        char *slash = strrchr(p, '/');
+        if (!slash || slash == p) return 0;
+        *slash = 0;
+    }
+    return st.st_dev;
+}
+
+static long long reserve(void) {
+#ifndef __PROSPERO__
+    const char *v = getenv("DEBRID_SPACE_RESERVE"); // tests
+    if (v) return atoll(v);
+#endif
+    return SPACE_RESERVE;
+}
+
+// What a download of total bytes needs: an archive is on the drive together with what comes out of it.
+static long long need_of(long long total, const char *name) {
+    char key[600];
+    return g_unpack && arc_kind(name, key, sizeof key) ? total * 2 : total;
+}
+
+// Free bytes at folder that no other job is going to use. all: count the queued jobs too (when adding one);
+// otherwise only those at work (when one starts: the queued ones are checked when their turn comes). -1 = unknown.
+static long long space_left_locked(const char *folder, const job *skip, int all) {
+    long long left = plat_free_space(folder);
+    if (left < 0) return -1;
+    dev_t dev = device_of(folder);
+    for (int i = 0; i < g_njobs; i++) {
+        job *j = g_jobs[i];
+        if (j == skip || !busy(j) || (!all && j->state == J_QUEUED) || j->total <= 0 || device_of(j->folder) != dev)
+            continue;
+        long long still = j->state == J_UNPACKING ? j->total : need_of(j->total, j->name) - j->done;
+        if (still > 0) left -= still;
+    }
+    left -= reserve();
+    return left > 0 ? left : 0;
+}
+
+static void size_text(long long b, char *out, size_t len) {
+    if (b >= 1000000000ll) snprintf(out, len, "%.1f GB", (double)b / 1e9);
+    else snprintf(out, len, "%.0f MB", (double)b / 1e6);
+}
+
+static void space_message(char *out, size_t len, long long need, long long left) {
+    char a[32], b[32];
+    size_text(need, a, sizeof a);
+    size_text(left, b, sizeof b);
+    snprintf(out, len, "not enough space on this drive: needs %s, %s free", a, b);
 }
 
 // ---------- persistence: queue.tsv (unfinished jobs) and settings.txt ----------
@@ -88,9 +170,11 @@ static void save_queue_locked(void) {
     for (int i = 0; i < g_njobs; i++) {
         job *j = g_jobs[i];
         if (j->state == J_DONE || j->state == J_CANCELLED) continue;
-        int st = j->state == J_FAILED ? J_FAILED : j->state == J_PAUSED ? J_PAUSED : J_QUEUED;
+        // An interrupted unpack runs again (the file is there); an interrupted move waits for the user.
+        int st = j->state == J_FAILED || j->state == J_MOVING ? J_FAILED : j->state == J_PAUSED ? J_PAUSED : J_QUEUED;
         fprintf(f, "%d\t%s\t%lld\t%lld\t", st, j->kind, j->item_id, j->file_id);
-        tsv_field(f, j->folder, 0), tsv_field(f, j->subdir, 0), tsv_field(f, j->name, 0), tsv_field(f, j->url, 1);
+        tsv_field(f, j->folder, 0), tsv_field(f, j->subdir, 0), tsv_field(f, j->name, 0), tsv_field(f, j->url, 0);
+        fprintf(f, "%d\t%lld\n", j->flags, (long long)j->total);
     }
     fclose(f);
     rename(tmp, path);
@@ -101,12 +185,14 @@ static void save_settings_locked(void) {
     snprintf(path, sizeof path, "%s/settings.txt", plat_app_dir());
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "parallel=%d\nconnections=%d\n", g_parallel, g_connections);
+    fprintf(f, "parallel=%d\nconnections=%d\nunpack=%d\ndelete=%d\nfolder=%s\n", g_parallel, g_connections, g_unpack,
+            g_delete, g_folder);
     fclose(f);
 }
 
 static void load_settings(void) {
-    char path[600], line[200];
+    char path[600], line[1100];
+    snprintf(g_folder, sizeof g_folder, "%s", plat_default_folder());
     snprintf(path, sizeof path, "%s/settings.txt", plat_app_dir());
     FILE *f = fopen(path, "r");
     if (!f) return;
@@ -114,17 +200,25 @@ static void load_settings(void) {
         int v;
         if (sscanf(line, "parallel=%d", &v) == 1 && v >= 1 && v <= 3) g_parallel = v;
         if (sscanf(line, "connections=%d", &v) == 1 && v >= 0 && v <= MAX_CONNS) g_connections = v;
+        if (sscanf(line, "unpack=%d", &v) == 1) g_unpack = !!v;
+        if (sscanf(line, "delete=%d", &v) == 1) g_delete = !!v;
+        if (!strncmp(line, "folder=", 7)) {
+            line[strcspn(line, "\r\n")] = 0;
+            if (plat_path_allowed(line + 7)) snprintf(g_folder, sizeof g_folder, "%s", line + 7);
+        }
     }
     fclose(f);
 }
+
+static void free_job(job *j) { free(j->url), free(j->direct), free(j->password), free(j->move_to), free(j); }
 
 static job *new_job_locked(void) {
     if (g_njobs == MAX_JOBS) {
         int i;
         for (i = 0; i < g_njobs; i++)
-            if (g_jobs[i]->state >= J_DONE && g_jobs[i]->state != J_PAUSED) break;
+            if (g_jobs[i]->state != J_PAUSED && !busy(g_jobs[i])) break;
         if (i == g_njobs) return NULL;
-        free(g_jobs[i]->url), free(g_jobs[i]->direct), free(g_jobs[i]);
+        free_job(g_jobs[i]);
         memmove(g_jobs + i, g_jobs + i + 1, (g_njobs - i - 1) * sizeof *g_jobs);
         g_njobs--;
     }
@@ -174,9 +268,9 @@ static void load_queue(void) {
     char *line = malloc(16384);
     while (line && fgets(line, 16384, f)) {
         line[strcspn(line, "\r\n")] = 0;
-        char *fields[8] = {0};
+        char *fields[10] = {0};
         int n = 0;
-        for (char *p = line; n < 8; n++) {
+        for (char *p = line; n < 10; n++) {
             fields[n] = p;
             char *t = strchr(p, '\t');
             if (!t) {
@@ -196,6 +290,10 @@ static void load_queue(void) {
         snprintf(j->subdir, sizeof j->subdir, "%s", fields[5]);
         snprintf(j->name, sizeof j->name, "%s", fields[6]);
         if (n > 7 && fields[7][0]) j->url = strdup(fields[7]);
+        if (n > 8) j->flags = atoi(fields[8]);
+        if (n > 9 && atoll(fields[9]) > 0) j->total = atoll(fields[9]);
+        if (j->flags & F_PASSWORD) snprintf(j->err, sizeof j->err, "the archive needs a password");
+        if (j->flags & F_NOSPACE) snprintf(j->err, sizeof j->err, "not enough space on this drive");
         build_path(j);
         peek_state(j);
         snprintf(j->note, sizeof j->note, "restored after restart");
@@ -972,7 +1070,7 @@ static int congested_error(long code, CURLcode rc) {
     }
 }
 
-enum { T_OK, T_STOPPED, T_RETRY, T_FATAL, T_RELINK };
+enum { T_OK, T_STOPPED, T_RETRY, T_FATAL, T_RELINK, T_NOSPACE };
 
 static int transfer(job *j, const char *url, char *err, size_t errlen) {
     char final_url[4096], part[1900];
@@ -1018,6 +1116,26 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
     x->total = total;
     net_host_of(final_url, x->cdn, sizeof x->cdn);
     if (net_is_debrid_cdn(final_url)) x->is_debrid = 1;
+
+    if (total > 0) { // does it fit? (what the partial file already occupies is not needed again)
+        char part_now[1900];
+        snprintf(part_now, sizeof part_now, "%s.part", j->path);
+        struct stat ps;
+        long long on_disk = stat(part_now, &ps) == 0 ? (long long)ps.st_blocks * 512 : 0;
+        pthread_mutex_lock(&g_lock);
+        j->total = total;
+        long long need = need_of(total, j->name) - (on_disk < total ? on_disk : total);
+        long long left = space_left_locked(j->folder, j, 0);
+        pthread_mutex_unlock(&g_lock);
+        if (left >= 0 && need > left) {
+            space_message(err, errlen, need, left);
+            curl_easy_cleanup(x->slots[0].h);
+            curl_multi_cleanup(x->multi);
+            pthread_mutex_destroy(&x->state_lock);
+            free(x);
+            return T_NOSPACE;
+        }
+    }
 
     int conns = g_connections == 0 ? AUTO_CONNS : g_connections;
     if (j->max_conns > 0 && conns > j->max_conns) conns = j->max_conns;
@@ -1704,7 +1822,7 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
         if (j->stop || g_quit) result = T_STOPPED;
         else if (w_err) {
             snprintf(err, errlen, "write failed: %s", strerror(w_err));
-            result = T_FATAL;
+            result = w_err == ENOSPC || w_err == EDQUOT ? T_NOSPACE : T_FATAL;
         } else if (x->relink_needed || x->http_error) {
             snprintf(err, errlen, "%s", x->err[0] ? x->err : "transfer failed");
             result = T_RELINK;
@@ -1722,7 +1840,7 @@ static void set_state(job *j, int st, const char *err) {
     pthread_mutex_lock(&g_lock);
     j->state = st;
     if (err) snprintf(j->err, sizeof j->err, "%s", err);
-    if (st >= J_DONE) j->finished_ms = plat_now_ms();
+    if (st == J_DONE || st == J_FAILED || st == J_PAUSED || st == J_CANCELLED) j->finished_ms = plat_now_ms();
     save_queue_locked();
     pthread_mutex_unlock(&g_lock);
 }
@@ -1779,6 +1897,320 @@ static void sleep_job_net(job *j, int ms) {
         sleep_job_ms(j, 1000);
 }
 
+// ---------- after a download: unpacking ----------
+
+static void dir_of(const job *j, char *out, size_t len) {
+    snprintf(out, len, "%s", j->path);
+    char *slash = strrchr(out, '/');
+    if (slash) *slash = 0;
+}
+
+// Another job holding a part of the same archive set as j.
+static int same_set(const job *o, const job *j, const char *dir, const char *key) {
+    char odir[1800], okey[600];
+    if (o == j || !arc_kind(o->name, okey, sizeof okey) || strcmp(okey, key)) return 0;
+    dir_of(o, odir, sizeof odir);
+    return !strcmp(odir, dir);
+}
+
+// The file is there: unpack it if it is an archive, once the other parts of its set are there too.
+static void finish_download(job *j) {
+    char dir[1800], key[600];
+    pthread_mutex_lock(&g_lock);
+    j->flags = 0;
+    j->err[0] = 0;
+    int unpack = g_unpack && arc_kind(j->name, key, sizeof key);
+    if (unpack) {
+        dir_of(j, dir, sizeof dir);
+        for (int i = 0; i < g_njobs && unpack; i++) {
+            job *o = g_jobs[i];
+            // A part still to come (or that failed or is paused): wait for it. Its end brings us back here.
+            if ((o->state == J_QUEUED || o->state == J_STARTING || o->state == J_RUNNING || o->state == J_PAUSED ||
+                 (o->state == J_FAILED && !(o->flags & F_PASSWORD))) &&
+                same_set(o, j, dir, key)) {
+                unpack = 0;
+                snprintf(j->note, sizeof j->note, "waiting for the other parts of the archive");
+            }
+        }
+    }
+    j->state = unpack ? J_UNPACKING : J_DONE;
+    if (unpack) j->x_done = j->x_total = 0, j->note[0] = 0;
+    else j->finished_ms = plat_now_ms();
+    save_queue_locked();
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_lock);
+}
+
+static void post_progress(void *ctx, long long done, long long total) {
+    job *j = ctx;
+    pthread_mutex_lock(&g_lock);
+    j->x_done = done, j->x_total = total;
+    pthread_mutex_unlock(&g_lock);
+}
+
+static int post_stopped(void *ctx) { return ((job *)ctx)->stop || g_quit; }
+
+static void run_unpack(job *j) {
+    char dir[1800], key[600], err[400] = "", password[256] = "";
+    pthread_mutex_lock(&g_lock);
+    dir_of(j, dir, sizeof dir);
+    int ok = arc_kind(j->name, key, sizeof key), delete_after = g_delete;
+    if (j->password) snprintf(password, sizeof password, "%s", j->password);
+    pthread_mutex_unlock(&g_lock);
+    plat_log("job %d: unpacking %s", j->id, j->path);
+    arc_cb cb = {post_progress, post_stopped, j};
+    int rc = ok ? arc_unpack(dir, key, password[0] ? password : NULL, delete_after, &cb, err, sizeof err) : ARC_FAILED;
+    memset(password, 0, sizeof password);
+    pthread_mutex_lock(&g_lock);
+    if (rc == ARC_OK) {
+        j->state = J_DONE;
+        snprintf(j->note, sizeof j->note, "%.*s", (int)sizeof j->note - 1, err[0] ? err : "unpacked");
+        j->err[0] = 0;
+        for (int i = 0; i < g_njobs; i++) { // the other parts' jobs are finished with it
+            job *o = g_jobs[i];
+            // (one that finished while this ran is waiting to unpack what is already unpacked)
+            if (!same_set(o, j, dir, key) || (o->state != J_DONE && o->state != J_FAILED && o->state != J_UNPACKING))
+                continue;
+            o->state = J_DONE, o->flags = 0, o->err[0] = 0;
+            snprintf(o->note, sizeof o->note, "unpacked");
+        }
+        plat_log("job %d: unpacked%s%s", j->id, err[0] ? ": " : "", err);
+    } else if (rc == ARC_MISSING) { // parts not queued yet: the next one that arrives tries again
+        j->state = J_DONE;
+        snprintf(j->note, sizeof j->note, "%s: download all of them to unpack", err);
+        plat_log("job %d: %s", j->id, err);
+    } else if (rc == ARC_STOPPED) {
+        if (!g_quit) j->state = j->stop == 2 ? J_CANCELLED : J_PAUSED; // at shutdown it stays, and runs again
+    } else {
+        j->state = J_FAILED;
+        j->flags = rc == ARC_PASSWORD ? F_PASSWORD : rc == ARC_NOSPACE ? F_NOSPACE : 0;
+        if (rc == ARC_FAILED) snprintf(j->err, sizeof j->err, "could not unpack: %.*s", 270, err);
+        else snprintf(j->err, sizeof j->err, "%.*s", (int)sizeof j->err - 1, err);
+        plat_log("job %d: not unpacked: %s", j->id, j->err);
+    }
+    j->x_done = j->x_total = 0;
+    j->finished_ms = plat_now_ms();
+    save_queue_locked();
+    pthread_mutex_unlock(&g_lock);
+}
+
+// ---------- moving a download to another drive ----------
+
+// The files a job has on disk: the partial one and its state, or the finished archive with its other parts.
+static int job_files(const job *j, char (*out)[1900], int max) {
+    int n = 0;
+    struct stat st;
+    static const char *const ends[] = {".part", ".part.state", ""};
+    for (int i = 0; i < 3 && n < max; i++) {
+        snprintf(out[n], sizeof out[n], "%s%s", j->path, ends[i]);
+        if (!stat(out[n], &st) && S_ISREG(st.st_mode)) n++;
+    }
+    char dir[1800], key[600];
+    dir_of(j, dir, sizeof dir);
+    if (!arc_kind(j->name, key, sizeof key)) return n;
+    for (int i = 0; i < g_njobs && n < max; i++) { // parts downloaded by their own jobs
+        if (!same_set(g_jobs[i], j, dir, key) || g_jobs[i]->state != J_DONE) continue;
+        snprintf(out[n], sizeof out[n], "%s", g_jobs[i]->path);
+        if (!stat(out[n], &st)) n++;
+    }
+    return n;
+}
+
+#define MAX_MOVE 200
+
+static int copy_file(job *j, const char *from, const char *to, char *err, size_t errlen) {
+    int in = open(from, O_RDONLY), out = in >= 0 ? open(to, O_WRONLY | O_CREAT | O_TRUNC, 0666) : -1;
+    char *buf = malloc(1 << 20);
+    int rc = in >= 0 && out >= 0 && buf ? 0 : -1;
+    while (!rc && !j->stop && !g_quit) {
+        ssize_t r = read(in, buf, 1 << 20);
+        if (r == 0) break;
+        for (ssize_t at = 0; r > 0 && at < r;) {
+            ssize_t w = write(out, buf + at, (size_t)(r - at));
+            if (w <= 0) {
+                r = -1;
+                break;
+            }
+            at += w;
+        }
+        if (r < 0) rc = -1;
+        else {
+            pthread_mutex_lock(&g_lock);
+            j->x_done += r;
+            pthread_mutex_unlock(&g_lock);
+        }
+    }
+    if (!rc && (j->stop || g_quit)) rc = -1, errno = EINTR;
+    if (rc) snprintf(err, errlen, "could not move to the other drive: %s", strerror(errno));
+    free(buf);
+    if (in >= 0) close(in);
+    if (out >= 0 && close(out) && !rc) rc = -1, snprintf(err, errlen, "could not move: %s", strerror(errno));
+    return rc;
+}
+
+// The job (and the other parts of its set) now live in folder; it goes back in the queue.
+static void moved_locked(job *j, const char *folder) {
+    char dir[1800], key[600];
+    dir_of(j, dir, sizeof dir);
+    if (arc_kind(j->name, key, sizeof key))
+        for (int i = 0; i < g_njobs; i++) {
+            job *o = g_jobs[i];
+            if (!same_set(o, j, dir, key) || o->state != J_DONE) continue;
+            snprintf(o->folder, sizeof o->folder, "%s", folder);
+            build_path(o);
+        }
+    snprintf(j->folder, sizeof j->folder, "%s", folder);
+    build_path(j);
+    j->flags = 0, j->err[0] = j->note[0] = 0, j->x_done = j->x_total = 0;
+    j->state = J_QUEUED;
+    save_queue_locked();
+    pthread_cond_broadcast(&g_cv);
+}
+
+static void run_move(job *j) {
+    static char from[MAX_MOVE][1900];
+    char to[1900], err[300] = "", folder[1024], dir[1800];
+    pthread_mutex_lock(&g_lock);
+    int n = job_files(j, from, MAX_MOVE);
+    snprintf(folder, sizeof folder, "%s", j->move_to ? j->move_to : j->folder);
+    size_t base = strlen(j->folder);
+    pthread_mutex_unlock(&g_lock);
+    int done = 0, rc = 0;
+    for (; done < n && !rc; done++) {
+        snprintf(to, sizeof to, "%s%s", folder, from[done] + base);
+        snprintf(dir, sizeof dir, "%s", to);
+        *strrchr(dir, '/') = 0;
+        if (mkdir_p(dir)) rc = -1, snprintf(err, sizeof err, "cannot create %s: %s", dir, strerror(errno));
+        else rc = copy_file(j, from[done], to, err, sizeof err);
+        if (rc) unlink(to);
+    }
+    pthread_mutex_lock(&g_lock);
+    if (!rc) {
+        for (int i = 0; i < n; i++) unlink(from[i]); // only once everything arrived
+        plat_log("job %d: moved to %s", j->id, folder);
+        moved_locked(j, folder);
+    } else {
+        for (int i = 0; i + 1 < done; i++) { // the copies made before the one that failed
+            snprintf(to, sizeof to, "%s%s", folder, from[i] + base);
+            unlink(to);
+        }
+        j->state = j->stop == 2 ? J_CANCELLED : J_FAILED;
+        j->flags = F_NOSPACE; // still where it was: another folder can be chosen
+        snprintf(j->err, sizeof j->err, "%s", err);
+        j->x_done = j->x_total = 0;
+        save_queue_locked();
+    }
+    free(j->move_to);
+    j->move_to = NULL;
+    pthread_mutex_unlock(&g_lock);
+}
+
+// One thread for what comes after a download, so the next download is not held up by it.
+static void *post_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_lock);
+        job *j = NULL;
+        while (!g_quit) {
+            for (int i = 0; i < g_njobs && !j; i++)
+                if (g_jobs[i]->state == J_UNPACKING || g_jobs[i]->state == J_MOVING) j = g_jobs[i];
+            if (j) break;
+            pthread_cond_wait(&g_cv, &g_lock);
+        }
+        if (g_quit) {
+            pthread_mutex_unlock(&g_lock);
+            return NULL;
+        }
+        j->stop = 0;
+        g_posting = 1;
+        int moving = j->state == J_MOVING;
+        pthread_mutex_unlock(&g_lock);
+        if (moving) run_move(j);
+        else run_unpack(j);
+        pthread_mutex_lock(&g_lock);
+        g_posting = 0;
+        pthread_cond_broadcast(&g_cv);
+        pthread_mutex_unlock(&g_lock);
+    }
+}
+
+int dl_move(int id, const char *folder, char *err, size_t errlen) {
+    if (!plat_path_allowed(folder)) {
+        snprintf(err, errlen, "folder not allowed (use /data/... or a USB drive /mnt/usbN/...)");
+        return -1;
+    }
+    char clean[1024];
+    snprintf(clean, sizeof clean, "%s", folder);
+    for (size_t n = strlen(clean); n > 1 && clean[n - 1] == '/';) clean[--n] = 0;
+    static char files[MAX_MOVE][1900];
+    pthread_mutex_lock(&g_lock);
+    job *j = NULL;
+    for (int i = 0; i < g_njobs; i++)
+        if (g_jobs[i]->id == id) j = g_jobs[i];
+    int rc = -1;
+    if (!j || (j->state != J_FAILED && j->state != J_PAUSED && j->state != J_QUEUED)) {
+        snprintf(err, errlen, "only a waiting, paused or failed download can be moved");
+    } else if (!strcmp(j->folder, clean)) {
+        snprintf(err, errlen, "it is in that folder already");
+    } else {
+        int n = job_files(j, files, MAX_MOVE);
+        long long bytes = 0, have = 0;
+        for (int i = 0; i < n; i++) {
+            struct stat st;
+            if (!stat(files[i], &st)) bytes += st.st_size, have += (long long)st.st_blocks * 512;
+        }
+        int same_drive = device_of(clean) == device_of(j->folder);
+        long long left = space_left_locked(clean, j, 1);
+        // The whole download has to fit there, whatever part of it has arrived.
+        long long need = j->total > 0 ? need_of(j->total, j->name) : bytes;
+        if (same_drive) need = need > have ? need - have : 0;
+        if (left >= 0 && need > left) {
+            space_message(err, errlen, need, left);
+            rc = -2;
+        } else if (same_drive) {
+            rc = 0;
+            size_t base = strlen(j->folder);
+            for (int i = 0; i < n && !rc; i++) {
+                char to[1900], dir[1900];
+                snprintf(to, sizeof to, "%s%s", clean, files[i] + base);
+                snprintf(dir, sizeof dir, "%s", to);
+                *strrchr(dir, '/') = 0;
+                if (mkdir_p(dir) || rename(files[i], to)) rc = -1, snprintf(err, errlen, "cannot move: %s", strerror(errno));
+            }
+            if (!rc) moved_locked(j, clean);
+        } else {
+            free(j->move_to);
+            j->move_to = strdup(clean);
+            j->state = J_MOVING;
+            j->err[0] = j->note[0] = 0;
+            j->x_done = 0, j->x_total = bytes;
+            save_queue_locked();
+            pthread_cond_broadcast(&g_cv);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return rc;
+}
+
+int dl_password(int id, const char *password) {
+    pthread_mutex_lock(&g_lock);
+    int rc = -1;
+    for (int i = 0; i < g_njobs; i++) {
+        job *j = g_jobs[i];
+        if (j->id != id || j->state != J_FAILED || !(j->flags & F_PASSWORD)) continue;
+        free(j->password);
+        j->password = strdup(password);
+        j->state = J_UNPACKING;
+        j->flags = 0, j->err[0] = j->note[0] = 0;
+        save_queue_locked();
+        pthread_cond_broadcast(&g_cv);
+        rc = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return rc;
+}
+
 static void run_job(job *j) {
     char err[300] = "", url[4096];
     char dir[1800];
@@ -1807,7 +2239,7 @@ static void run_job(job *j) {
         j->total = j->done = st.st_size;
         snprintf(j->note, sizeof j->note, "already there, not downloaded again");
         pthread_mutex_unlock(&g_lock);
-        set_state(j, J_DONE, "");
+        finish_download(j);
         return;
     }
     plat_log("job %d: start %s", j->id, j->path);
@@ -1880,8 +2312,15 @@ static void run_job(job *j) {
             pthread_mutex_lock(&g_lock);
             j->note[0] = 0;
             pthread_mutex_unlock(&g_lock);
-            set_state(j, J_DONE, "");
+            finish_download(j);
             return;
+        }
+        if (r == T_NOSPACE) { // retrying cannot help: the user picks another folder (or makes room)
+            pthread_mutex_lock(&g_lock);
+            j->flags = F_NOSPACE;
+            snprintf(j->err, sizeof j->err, "%s", err);
+            pthread_mutex_unlock(&g_lock);
+            break;
         }
         int progressed = new_bytes >= (1024ll * 1024);
         if (r != T_STOPPED && r != T_FATAL && progressed && total_attempts + 1 < 50) {
@@ -1965,10 +2404,12 @@ void dl_init(int workers) {
     load_queue();
     pthread_mutex_unlock(&g_lock);
     for (int i = 0; i < workers; i++) plat_start_thread(worker, NULL);
+    plat_start_thread(post_worker, NULL);
 }
 
 int dl_add(const char *kind, long long item_id, long long file_id, const char *url, const char *folder,
-           const char *subdir, const char *name, char *err, size_t errlen) {
+           const char *subdir, const char *name, long long size, long long *need, long long *left, char *err,
+           size_t errlen) {
     int is_pmfile = !strcmp(kind, "pmfile"),
         is_rd = !strcmp(kind, "rd") || !strcmp(kind, "pm") || is_pmfile, is_url = !strcmp(kind, "url") || is_rd;
     if (!is_url && strcmp(kind, "torrents") && strcmp(kind, "webdl") && strcmp(kind, "usenet")) {
@@ -2023,6 +2464,15 @@ int dl_add(const char *kind, long long item_id, long long file_id, const char *u
         snprintf(err, errlen, "already in the queue");
         return -1;
     }
+    if (size > 0) { // refuse what cannot fit, before anything is downloaded
+        long long want = need_of(size, clean_name), have = space_left_locked(tmp.folder, NULL, 1);
+        if (have >= 0 && want > have) {
+            pthread_mutex_unlock(&g_lock);
+            *need = want, *left = have;
+            space_message(err, errlen, want, have);
+            return -2;
+        }
+    }
     job *j = new_job_locked();
     if (!j) {
         pthread_mutex_unlock(&g_lock);
@@ -2037,6 +2487,7 @@ int dl_add(const char *kind, long long item_id, long long file_id, const char *u
     snprintf(j->name, sizeof j->name, "%s", clean_name);
     build_path(j);
     j->state = J_QUEUED;
+    if (size > 0) j->total = size;
     int id = j->id;
     save_queue_locked();
     pthread_cond_broadcast(&g_cv);
@@ -2067,7 +2518,8 @@ static int stop_job(int id, int how) {
                 unlink(p);
             }
             save_queue_locked();
-        } else if (j->state == J_STARTING || j->state == J_RUNNING) j->stop = how;
+        } else if (j->state == J_STARTING || j->state == J_RUNNING || j->state == J_UNPACKING ||
+                   j->state == J_MOVING) j->stop = how;
     }
     pthread_mutex_unlock(&g_lock);
     return rc;
@@ -2082,6 +2534,7 @@ int dl_retry(int id) {
     int rc = -1;
     if (j && (j->state == J_FAILED || j->state == J_PAUSED || j->state == J_CANCELLED)) {
         j->state = J_QUEUED;
+        j->flags = 0;
         j->err[0] = j->note[0] = 0;
         save_queue_locked();
         pthread_cond_broadcast(&g_cv);
@@ -2092,7 +2545,7 @@ int dl_retry(int id) {
 }
 
 static void remove_at_locked(int i) {
-    free(g_jobs[i]->url), free(g_jobs[i]->direct), free(g_jobs[i]);
+    free_job(g_jobs[i]);
     memmove(g_jobs + i, g_jobs + i + 1, (g_njobs - i - 1) * sizeof *g_jobs);
     g_njobs--;
 }
@@ -2103,7 +2556,7 @@ int dl_remove(int id) {
     for (int i = 0; i < g_njobs; i++) {
         job *j = g_jobs[i];
         if (j->id != id) continue;
-        if (j->state == J_STARTING || j->state == J_RUNNING) break;
+        if (j->state == J_STARTING || j->state == J_RUNNING || j->state == J_UNPACKING || j->state == J_MOVING) break;
         remove_at_locked(i);
         save_queue_locked();
         rc = 0;
@@ -2124,17 +2577,49 @@ void dl_clear_finished(void) {
 int dl_active_count(void) {
     pthread_mutex_lock(&g_lock);
     int n = 0;
-    for (int i = 0; i < g_njobs; i++) n += g_jobs[i]->state <= J_RUNNING;
+    for (int i = 0; i < g_njobs; i++) n += busy(g_jobs[i]);
     pthread_mutex_unlock(&g_lock);
     return n;
 }
 
-void dl_settings(int parallel, int connections) {
+void dl_settings(const char *folder, int unpack, int delete_after, int parallel, int connections) {
     pthread_mutex_lock(&g_lock);
+    if (folder && folder[0] && plat_path_allowed(folder)) {
+        snprintf(g_folder, sizeof g_folder, "%s", folder);
+        for (size_t n = strlen(g_folder); n > 1 && g_folder[n - 1] == '/';) g_folder[--n] = 0;
+    }
+    if (unpack >= 0) g_unpack = !!unpack;
+    if (delete_after >= 0) g_delete = !!delete_after;
     if (parallel >= 1 && parallel <= 3) g_parallel = parallel;
     if (connections >= 0 && connections <= MAX_CONNS) g_connections = connections;
     save_settings_locked();
     pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_lock);
+}
+
+void dl_settings_json(sbuf *o) {
+    pthread_mutex_lock(&g_lock);
+    sb_puts(o, "{\"ok\":true,\"folder\":");
+    sb_json_str(o, g_folder);
+    long long left = space_left_locked(g_folder, NULL, 1);
+    sb_printf(o, ",\"free\":%lld,\"unpack\":%s,\"delete_archives\":%s,\"parallel\":%d,\"connections\":%d}", left,
+              g_unpack ? "true" : "false", g_delete ? "true" : "false", g_parallel, g_connections);
+    pthread_mutex_unlock(&g_lock);
+}
+
+// need: bytes of the downloads about to be queued, archive: how many of those bytes are archives.
+void dl_space_json(sbuf *o, const char *folder, long long need, long long archive) {
+    pthread_mutex_lock(&g_lock);
+    long long left = space_left_locked(folder, NULL, 1);
+    if (g_unpack && archive > 0) need += archive;
+    sb_printf(o, "{\"ok\":true,\"free\":%lld,\"need\":%lld,\"fits\":%s}", left, need,
+              left < 0 || need <= left ? "true" : "false");
+    pthread_mutex_unlock(&g_lock);
+}
+
+void dl_default_folder(char *out, size_t len) {
+    pthread_mutex_lock(&g_lock);
+    snprintf(out, len, "%s", g_folder);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -2165,6 +2650,9 @@ void dl_jobs_json(sbuf *o) {
         sb_json_str(o, j->err);
         sb_puts(o, ",\"note\":");
         sb_json_str(o, j->note);
+        sb_printf(o, ",\"nospace\":%s,\"needpass\":%s,\"x_done\":%lld,\"x_total\":%lld",
+                  j->flags & F_NOSPACE ? "true" : "false", j->flags & F_PASSWORD ? "true" : "false",
+                  (long long)j->x_done, (long long)j->x_total);
         sb_puts(o, "}");
     }
     sb_puts(o, "]}");
@@ -2176,7 +2664,7 @@ void dl_shutdown(void) {
     g_quit = 1;
     pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_lock);
-    for (int i = 0; i < 100 && g_running; i++) plat_sleep_ms(100);
+    for (int i = 0; i < 100 && (g_running || g_posting); i++) plat_sleep_ms(100);
     pthread_mutex_lock(&g_lock);
     save_queue_locked();
     pthread_mutex_unlock(&g_lock);

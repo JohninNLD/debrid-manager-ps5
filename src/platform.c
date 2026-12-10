@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -56,6 +57,32 @@ void plat_init(void) {
     if (old) adopt_old_dir(old);
 #endif
     mkdir_p(g_app_dir);
+}
+
+long long plat_free_space(const char *path) {
+    char p[1900];
+    snprintf(p, sizeof p, "%s", path);
+#ifndef __PROSPERO__
+    const char *fake = getenv("DEBRID_TEST_FREE_FILE"); // tests: lines of "<folder> <free bytes>"
+    FILE *f = fake ? fopen(fake, "r") : NULL;
+    if (f) {
+        char dir[1024];
+        long long bytes, found = -2;
+        while (fscanf(f, "%1023s %lld", dir, &bytes) == 2) {
+            size_t n = strlen(dir);
+            if (!strncmp(path, dir, n) && (!path[n] || path[n] == '/')) found = bytes;
+        }
+        fclose(f);
+        if (found != -2) return found;
+    }
+#endif
+    struct statvfs vs;
+    while (statvfs(p, &vs) != 0) { // not made yet: ask about the folder above
+        char *slash = strrchr(p, '/');
+        if (!slash || slash == p) return -1;
+        *slash = 0;
+    }
+    return (long long)vs.f_bavail * (long long)vs.f_frsize;
 }
 
 const char *plat_app_dir(void) { return g_app_dir; }
