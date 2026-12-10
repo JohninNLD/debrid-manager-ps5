@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the title's icon0.png (512x512): a download arrow over a tray on TorBox-like green. numpy + zlib only.
+"""Draws the home-screen app's icon, web/icon0.png (512x512): a download arrow over a tray on TorBox-like green. numpy + zlib only.
 
     make_icon.py OUT.png
 """

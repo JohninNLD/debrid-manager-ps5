@@ -35,8 +35,8 @@ static int check_key(int p, const char *key, char *err, size_t errlen) {
     sbuf u;
     sb_init(&u);
     int rc = p == PROV_RD   ? rd_check_key(key, &u, err, errlen)
-             : p == PROV_AD ? ad_check_key(key, &u, err, errlen)
-                            : tb_check_key(key, &u, err, errlen);
+              : p == PROV_PM ? pm_check_key(key, &u, err, errlen)
+                             : tb_check_key(key, &u, err, errlen);
     if (rc == 1) {
         pthread_mutex_lock(&g_user_lock);
         snprintf(g_user_json[p], sizeof g_user_json[p], "%s", u.data ? u.data : "{}");
@@ -46,11 +46,11 @@ static int check_key(int p, const char *key, char *err, size_t errlen) {
     return rc;
 }
 
-// The provider a request names (?provider= or form field), TorBox when none is given.
+// The provider a request names (?provider= or form field), -1 when none is given or it is unknown.
 static int req_provider(http_req *r) {
     char id[32];
     if (!form_get(r->query, "provider", id, sizeof id) && !(r->body && form_get(r->body, "provider", id, sizeof id)))
-        return PROV_TORBOX;
+        return -1;
     return prov_find(id);
 }
 
@@ -69,13 +69,13 @@ static void route_status(http_req *r) {
     plat_local_ip(ip, sizeof ip);
     sbuf b;
     sb_init(&b);
-    sb_printf(&b, "{\"ok\":true,\"version\":\"%s\",\"mode\":\"%s\",\"ip\":\"%s\",\"port\":%d,\"default_folder\":",
-              APP_VERSION, plat_mode(), ip, APP_PORT);
+    sb_printf(&b, "{\"ok\":true,\"app\":\"" APP_NAME "\",\"version\":\"%s\",\"mode\":\"%s\",\"ip\":\"%s\",\"port\":%d,\"default_folder\":",
+              APP_VERSION, plat_mode(), ip, httpd_port());
     sb_json_str(&b, plat_default_folder());
     sb_puts(&b, ",\"providers\":{");
     for (int p = 0; p < PROV_COUNT; p++) {
-        sb_printf(&b, "%s\"%s\":{\"title\":\"%s\",\"logged_in\":%s,\"key_file\":", p ? "," : "", providers[p].id,
-                  providers[p].title, logged[p] ? "true" : "false");
+        sb_printf(&b, "%s\"%s\":{\"title\":\"%s\",\"logged_in\":%s,\"sign_in_available\":%s,\"key_file\":", p ? "," : "",
+                  providers[p].id, providers[p].title, logged[p] ? "true" : "false", signin_available(p) ? "true" : "false");
         sb_json_str(&b, cred_path(p));
         pthread_mutex_lock(&g_user_lock);
         sb_printf(&b, ",\"user\":%s", logged[p] && g_user_json[p][0] ? g_user_json[p] : "null");
@@ -89,46 +89,35 @@ static void route_status(http_req *r) {
     sb_free(&b);
 }
 
-static void route_login(http_req *r) {
+// Signing in with a device code: POST starts it (nothing happens when one runs already), GET tells how it goes.
+// The reply is what the page shows: the code, where to enter it, and whether it waits or stopped.
+static void route_signin(http_req *r, int start) {
     int p = req_provider(r);
     if (p < 0) {
         json_err(r->fd, 400, "unknown provider");
         return;
     }
-    char key[256], err[300] = "";
-    form_get(r->body, "key", key, sizeof key);
-    // Tokens are plain ASCII; trim spaces a paste may bring.
-    char *k = key;
-    while (*k == ' ' || *k == '\t') k++;
-    size_t n = strlen(k);
-    while (n && (k[n - 1] == ' ' || k[n - 1] == '\t' || k[n - 1] == '\r' || k[n - 1] == '\n')) k[--n] = 0;
-    for (char *c = k; *c; c++)
-        if (*c < 0x21 || *c > 0x7e) {
-            memset(key, 0, sizeof key);
-            json_err(r->fd, 400, "the key has unexpected characters");
-            return;
-        }
-    if (n < 8) {
-        char msg[100];
-        snprintf(msg, sizeof msg, "paste your %s API %s", providers[p].title, p == PROV_RD ? "token" : "key");
+    if (start && signin_start(p) == -2) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "%s cannot be signed in to in this build", providers[p].title);
         json_err(r->fd, 400, msg);
         return;
     }
-    int rc = check_key(p, k, err, sizeof err);
-    if (rc == 1) {
-        if (cred_set(p, k)) {
-            memset(key, 0, sizeof key);
-            json_err(r->fd, 500, "could not save the key on the console");
-            return;
-        }
-        plat_log("login: %s key accepted and stored", providers[p].title);
-        memset(key, 0, sizeof key);
-        route_status(r);
+    sbuf b;
+    sb_init(&b);
+    signin_json(p, &b);
+    http_send_json(r->fd, 200, &b);
+    sb_free(&b);
+}
+
+static void route_signin_cancel(http_req *r) {
+    int p = req_provider(r);
+    if (p < 0) {
+        json_err(r->fd, 400, "unknown provider");
         return;
     }
-    plat_log("login: %s key not accepted (%s)", providers[p].title, err);
-    json_err(r->fd, rc == 0 ? 401 : 502, err);
-    memset(key, 0, sizeof key);
+    signin_cancel(p);
+    json_ok(r->fd);
 }
 
 static void route_logout(http_req *r) {
@@ -137,6 +126,8 @@ static void route_logout(http_req *r) {
         json_err(r->fd, 400, "unknown provider");
         return;
     }
+    signin_cancel(p); // a sign-in that still waits must not store a key after this
+    if (p == PROV_RD) rd_signout();
     cred_clear(p);
     pthread_mutex_lock(&g_user_lock);
     g_user_json[p][0] = 0;
@@ -198,10 +189,10 @@ static void route_rd(http_req *r, const char *what) {
     sb_free(&b);
 }
 
-// AllDebrid: /api/ad/magnets, /api/ad/links, /api/ad/history, /api/ad/files?id=
-static void route_ad(http_req *r, const char *what) {
-    char id[32], err[300] = "", key[256];
-    int logged = cred_get(PROV_AD, key, sizeof key) == 0;
+// Premiumize: /api/pm/folder?id= (the cloud's root without an id), /api/pm/transfers, /api/pm/unlock?url=
+static void route_pm(http_req *r, const char *what) {
+    char id[160], err[300] = "", key[256];
+    int logged = cred_get(PROV_PM, key, sizeof key) == 0;
     memset(key, 0, sizeof key);
     if (!logged) {
         json_err(r->fd, 401, "not logged in");
@@ -210,18 +201,28 @@ static void route_ad(http_req *r, const char *what) {
     sbuf b;
     sb_init(&b);
     int status;
-    if (!strcmp(what, "files")) {
+    if (!strcmp(what, "folder")) {
         form_get(r->query, "id", id, sizeof id);
-        status = ad_files(id, &b, err, sizeof err);
-    } else if (!strcmp(what, "magnets") || !strcmp(what, "links") || !strcmp(what, "history")) {
-        status = ad_list(what, &b, err, sizeof err);
+        status = pm_list("folder", id, &b, err, sizeof err);
+    } else if (!strcmp(what, "transfers")) {
+        status = pm_list("transfers", "", &b, err, sizeof err);
+    } else if (!strcmp(what, "unlock")) { // what a hoster link would download: the page queues it file by file
+        char *url = malloc(8192);
+        if (!url) return;
+        form_get(r->query, "url", url, 8192);
+        int rc = pm_directdl(url, &b, err, sizeof err);
+        free(url);
+        if (rc) json_err(r->fd, rc == 401 ? 401 : 502, err[0] ? err : "Premiumize gave no answer");
+        else http_send_json(r->fd, 200, &b);
+        sb_free(&b);
+        return;
     } else {
         sb_free(&b);
         json_err(r->fd, 404, "unknown API call");
         return;
     }
     if (status == 200 && b.data) http_send_json(r->fd, 200, &b);
-    else json_err(r->fd, status, err[0] ? err : "no answer");
+    else json_err(r->fd, status == 401 ? 401 : status >= 400 && status < 500 ? status : 502, err[0] ? err : "no answer");
     sb_free(&b);
 }
 
@@ -592,20 +593,22 @@ void api_handle(http_req *r) {
     }
     const char *p = r->path + 5;
     if (post && !r->has_app_header) { // a page on another site cannot send this header without CORS
-        json_err(r->fd, 403, "missing X-TorBox-PS5 header");
+        json_err(r->fd, 403, "missing X-Debrid-Manager header");
         return;
     }
     if (get && !strcmp(p, "status")) route_status(r);
     else if (get && !strcmp(p, "list")) route_list(r);
     else if (get && !strncmp(p, "rd/", 3)) route_rd(r, p + 3);
-    else if (get && !strncmp(p, "ad/", 3)) route_ad(r, p + 3);
+    else if (get && !strncmp(p, "pm/", 3)) route_pm(r, p + 3);
+    else if (get && !strcmp(p, "signin")) route_signin(r, 0);
     else if (get && !strcmp(p, "update")) route_update(r);
     else if (get && !strcmp(p, "dirs")) route_dirs(r);
     else if (get && !strcmp(p, "jobs")) route_jobs(r);
     else if (get && !strcmp(p, "log")) route_log(r);
     else if (get && !strcmp(p, "sha256")) route_sha256(r);
     else if (get && !strcmp(p, "speedtest")) route_speedtest(r);
-    else if (post && !strcmp(p, "login")) route_login(r);
+    else if (post && !strcmp(p, "signin")) route_signin(r, 1);
+    else if (post && !strcmp(p, "signin/cancel")) route_signin_cancel(r);
     else if (post && !strcmp(p, "logout")) route_logout(r);
     else if (post && !strcmp(p, "mkdir")) route_mkdir(r);
     else if (post && !strcmp(p, "download")) route_download(r);

@@ -2,6 +2,7 @@
 #include "app.h"
 
 #include <errno.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,4 +165,43 @@ void url_encode(const char *in, char *out, size_t len) {
         else out[o++] = '%', out[o++] = hex[*p >> 4], out[o++] = hex[*p & 15];
     }
     out[o] = 0;
+}
+
+// A number that comes as a number or as a string ("600").
+long long json_num(const char *val, long long def) {
+    char s[32] = "";
+    if (val && *val == '"') {
+        if (json_string(val, s, sizeof s)) return def;
+        val = s;
+    }
+    return json_int(val, def);
+}
+
+// The address that goes into a sign-in's QR code and link. url (the service's answer) is used only when it is an
+// https address on one of hosts (space-separated), has plain URL characters only and does not carry the device
+// code (a secret: whoever has it is signed in once the user approves). Anything else gives fallback.
+void safe_device_url(const char *url, const char *hosts, const char *fallback, const char *device_code, char *out,
+                     size_t len) {
+    size_t n = url ? strlen(url) : 0;
+    int ok = url && n > 8 && n < len && !strncasecmp(url, "https://", 8);
+    if (ok)
+        for (const char *p = url; *p; p++)
+            if (!isalnum((unsigned char)*p) && !strchr("-._~:/?=&%#+", *p)) ok = 0;
+    if (ok && device_code && device_code[0] && strstr(url, device_code)) ok = 0;
+    if (ok) {
+        const char *h = url + 8, *end = h + strcspn(h, "/?#");
+        size_t hl = (size_t)(end - h);
+        char host[128] = "";
+        if (hl < sizeof host) {
+            memcpy(host, h, hl);
+            for (char *p = host; *p; p++) *p = (char)tolower((unsigned char)*p);
+        }
+        int own = 0;
+        char list[256];
+        snprintf(list, sizeof list, "%s", hosts);
+        for (char *save, *t = strtok_r(list, " ", &save); t; t = strtok_r(NULL, " ", &save))
+            if (!strcmp(host, t)) own = 1;
+        if (!own) ok = 0;
+    }
+    snprintf(out, len, "%s", ok ? url : fallback);
 }

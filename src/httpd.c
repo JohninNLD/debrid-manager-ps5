@@ -2,6 +2,7 @@
 // Every socket wait goes through poll(): the console ignores O_NONBLOCK/FIONBIO on sockets.
 #include "app.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -121,7 +122,8 @@ static void handle(int fd) {
     for (char *line = strstr(head, "\r\n"); line; line = strstr(line + 2, "\r\n")) {
         char *h = line + 2;
         if (!strncasecmp(h, "Content-Length:", 15)) clen = strtoul(h + 15, NULL, 10);
-        else if (!strncasecmp(h, "X-TorBox-PS5:", 13)) req.has_app_header = 1;
+        // The old name is accepted too: a page left open across the update still sends it.
+        else if (!strncasecmp(h, "X-Debrid-Manager:", 17) || !strncasecmp(h, "X-TorBox-PS5:", 13)) req.has_app_header = 1;
         else if (!strncasecmp(h, "Range:", 6)) {
             const char *v = h + 6;
             while (*v == ' ' || *v == '\t') v++;
@@ -172,12 +174,47 @@ static void *conn_thread(void *arg) {
     return NULL;
 }
 
+static volatile int g_resumed; // SIGCONT: the console resumed (rest mode)
+static unsigned g_wakes;      // how often the server reopened its socket after a rest mode
+static int g_port = APP_PORT;
+
+// A handler may only set a flag; the loops do the actual work.
+static void on_stop(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static void on_resume(int sig) {
+    (void)sig;
+    g_resumed = 1;
+}
+
+static void catch_signal(int sig, void (*handler)(int)) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, NULL); // the signal also cuts short a wait in progress, so a stop is noticed at once
+}
+
+// SIGTERM/SIGINT ask for a stop (the loop then ends and the downloads save their state); SIGCONT says the
+// console resumed. Called at start-up, so a stop is noticed from the first moment.
+void httpd_init_signals(void) {
+    signal(SIGPIPE, SIG_IGN); // a browser that hangs up mid-answer must not end the process
+    catch_signal(SIGTERM, on_stop);
+    catch_signal(SIGINT, on_stop);
+    catch_signal(SIGCONT, on_resume);
+}
+
 int httpd_listen(int port) {
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); // a browser that hangs up mid-answer must not end the process
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_NOSIGPIPE
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     a.sin_port = htons((unsigned short)port);
@@ -188,33 +225,93 @@ int httpd_listen(int port) {
         return -1;
     }
     plat_log("listening on port %d", port);
+    g_port = port;
     return s;
 }
 
-int httpd_run(int s) {
-    int one = 1;
+// Waits up to ms for a connection. 1 = one is waiting, 0 = the time passed, -1 = a stop was asked for.
+static int wait_visitor(int s, int ms) {
+    struct pollfd p = {s, POLLIN, 0};
+    int r;
+    do r = poll(&p, 1, ms);
+    while (r < 0 && errno == EINTR); // a signal: asked again below
+    return g_stop ? -1 : r > 0 && (p.revents & POLLIN) ? 1 : 0;
+}
+
+int httpd_run(int listen_fd) {
+    int one = 1, s = listen_fd;
+    g_wakes = 0, g_resumed = 0;
+    // Rest mode: the process keeps running, but the system closes the listening socket (without an error) and
+    // the network goes away until the console wakes. Two signs of a wake-up, either one is enough: SIGCONT, and
+    // the console's address having changed (it disappears into rest mode and comes back on waking).
+    char addr[INET_ADDRSTRLEN] = "", shown[INET_ADDRSTRLEN] = "";
+    plat_local_ipv4(addr, sizeof addr);
+    memcpy(shown, addr, sizeof shown);
+    int64_t reopen_ms = 0, last_check_ms = 0; // reopen_ms: when to open the socket again, 0 = not planned yet
     while (!g_stop) {
-        if (wait_fd(s, POLLIN, 500) <= 0) continue;
-        int c = accept(s, NULL, NULL);
-        if (c < 0) continue;
-        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        pthread_mutex_lock(&g_conn_lock);
-        int busy = g_conns >= MAX_CONNS;
-        if (!busy) g_conns++;
-        pthread_mutex_unlock(&g_conn_lock);
-        if (busy || plat_start_thread(conn_thread, (void *)(intptr_t)c)) {
-            if (!busy) {
+        int ready = s >= 0 ? wait_visitor(s, 500) : 0; // while there is no socket, this is just the loop's tick
+        if (g_stop) break;
+        if (s < 0) plat_sleep_ms(500);
+        else if (ready > 0) {
+            int c = accept(s, NULL, NULL);
+            if (c >= 0) {
+                setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                 pthread_mutex_lock(&g_conn_lock);
-                g_conns--;
+                int busy = g_conns >= MAX_CONNS;
+                if (!busy) g_conns++;
                 pthread_mutex_unlock(&g_conn_lock);
+                if (busy || plat_start_thread(conn_thread, (void *)(intptr_t)c)) {
+                    if (!busy) {
+                        pthread_mutex_lock(&g_conn_lock);
+                        g_conns--;
+                        pthread_mutex_unlock(&g_conn_lock);
+                    }
+                    http_send(c, 500, "text/plain", "busy", 4, NULL);
+                    close(c);
+                }
             }
-            http_send(c, 500, "text/plain", "busy", 4, NULL);
-            close(c);
+        }
+        // Once a second: the address, and whether the console resumed.
+        int64_t now = plat_now_ms();
+        int woke = g_resumed;
+        g_resumed = 0;
+        if (now - last_check_ms >= 1000) {
+            last_check_ms = now;
+            char was[INET_ADDRSTRLEN];
+            memcpy(was, addr, sizeof was);
+            plat_local_ipv4(addr, sizeof addr);
+            if (strcmp(was, addr) != 0) {
+                plat_log("network address '%s' -> '%s'", was, addr);
+                woke = 1;
+            }
+        }
+        if (woke && s >= 0) {
+            plat_log("the console woke up: closing the page's socket until the network is back");
+            close(s);
+            s = -1;
+            reopen_ms = 0;
+            g_wakes++;
+        }
+        // Open again 2 s after the console has an address (the network needs a moment after waking); if that
+        // fails (the port is busy), try again every 10 s.
+        if (s < 0 && addr[0]) {
+            if (!reopen_ms) reopen_ms = now + 2000;
+            else if (now >= reopen_ms) {
+                s = httpd_listen(g_port);
+                reopen_ms = s >= 0 ? 0 : now + 10000;
+                if (s >= 0 && strcmp(shown, addr) != 0) { // a new address: say where the page is now
+                    plat_notify(APP_NAME " is still running: http://%s:%d", addr, g_port);
+                    memcpy(shown, addr, sizeof shown);
+                }
+            }
         }
     }
-    close(s);
+    if (s >= 0) close(s);
     for (int i = 0; i < 50 && g_conns; i++) plat_sleep_ms(100);
     return 0;
 }
 
 void httpd_stop(void) { g_stop = 1; }
+int httpd_stopped(void) { return g_stop; }
+unsigned httpd_wakes(void) { return g_wakes; }
+int httpd_port(void) { return g_port; }

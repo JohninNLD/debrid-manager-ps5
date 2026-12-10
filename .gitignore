@@ -1,5 +1,6 @@
 build/
 *.key
+debrid-data/
 torbox-data/
 __pycache__/
 .DS_Store

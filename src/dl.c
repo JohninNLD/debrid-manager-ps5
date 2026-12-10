@@ -40,8 +40,9 @@ typedef struct job {
     volatile int stop; // 1 = pause, 2 = cancel (delete the partial file)
     char kind[12];
     long long item_id, file_id;
-    char *url;    // kind "url": the link; kind "rd"/"ad": the hoster link Real-Debrid/AllDebrid unrestricts
-    char *direct; // kind "rd"/"ad": the last unrestricted (direct) link, kept in memory only: it expires
+    char *url;    // kind "url": the link; "rd"/"pm": the hoster link Real-Debrid/Premiumize turns into a direct
+                  // link; "pmfile": the id of a file in the Premiumize cloud
+    char *direct; // kind "rd"/"pm"/"pmfile": the last direct link, kept in memory only: it expires
     int max_conns; // the server's limit on connections per file (Real-Debrid's "chunks"), 0 = none
     char folder[1024], subdir[512], name[256], path[1800];
     int64_t total, done, start_done, started_ms, finished_ms;
@@ -980,7 +981,8 @@ static int transfer(job *j, const char *url, char *err, size_t errlen) {
     x->j = j;
     pthread_mutex_init(&x->state_lock, NULL);
     x->is_debrid = net_is_debrid_cdn(url) || !strcmp(j->kind, "torrents") || !strcmp(j->kind, "webdl") ||
-                   !strcmp(j->kind, "usenet") || !strcmp(j->kind, "rd") || !strcmp(j->kind, "ad");
+                   !strcmp(j->kind, "usenet") || !strcmp(j->kind, "rd") || !strcmp(j->kind, "pm") ||
+                   !strcmp(j->kind, "pmfile");
     x->stall_ms = test_env_int("TORBOX_STALL_MS", 30000);
     x->low_speed_time = test_env_int("TORBOX_LOW_SPEED_TIME", 20);
 
@@ -1725,7 +1727,8 @@ static void set_state(job *j, int st, const char *err) {
     pthread_mutex_unlock(&g_lock);
 }
 
-// Real-Debrid or AllDebrid: hoster link -> direct link (kept in memory only).
+// Real-Debrid or Premiumize: a hoster link -> direct link; Premiumize's cloud: a file's id -> its download link.
+// The direct link is kept in memory only.
 static int hoster_resolve(job *j, char *url, size_t urllen, char *err, size_t errlen, int *permanent) {
     *permanent = 0;
     if (j->direct) {
@@ -1735,9 +1738,11 @@ static int hoster_resolve(job *j, char *url, size_t urllen, char *err, size_t er
     char name[256] = "";
     int chunks = 0;
     const char *link = j->url ? j->url : "";
-    if (!strcmp(j->kind, "ad") ? ad_unlock(link, url, urllen, name, sizeof name, permanent, err, errlen)
-                               : rd_unrestrict(link, url, urllen, name, sizeof name, &chunks, permanent, err, errlen))
-        return -1;
+    int rc;
+    if (!strcmp(j->kind, "pm")) rc = pm_unlock(link, j->file_id, url, urllen, name, sizeof name, permanent, err, errlen);
+    else if (!strcmp(j->kind, "pmfile")) rc = pm_file_link(link, url, urllen, name, sizeof name, permanent, err, errlen);
+    else rc = rd_unrestrict(link, url, urllen, name, sizeof name, &chunks, permanent, err, errlen);
+    if (rc) return -1;
     pthread_mutex_lock(&g_lock);
     free(j->direct);
     j->direct = strdup(url);
@@ -1766,10 +1771,19 @@ static void sleep_job_ms(job *j, int ms) {
     }
 }
 
+// Waits before a retry. While the console has no network address (it is in rest mode, or just woke up), the wait
+// goes on until the network is back: those minutes are not spent on retries that cannot work.
+static void sleep_job_net(job *j, int ms) {
+    sleep_job_ms(j, ms);
+    for (int waited = 0; waited < 24 * 3600 * 1000 && !j->stop && !g_quit && !plat_net_online(); waited += 1000)
+        sleep_job_ms(j, 1000);
+}
+
 static void run_job(job *j) {
     char err[300] = "", url[4096];
     char dir[1800];
-    int is_rd = !strcmp(j->kind, "rd") || !strcmp(j->kind, "ad"), permanent = 0; // hoster link to unrestrict
+    int is_rd = !strcmp(j->kind, "rd") || !strcmp(j->kind, "pm") || !strcmp(j->kind, "pmfile"),
+        permanent = 0; // a link that is turned into a direct one when the download starts
     int is_tb = !strcmp(j->kind, "torrents") || !strcmp(j->kind, "webdl") || !strcmp(j->kind, "usenet");
     for (int i = 0; is_rd && !j->name[0] && i < 3; i++) {
         if (i) sleep_job_ms(j, 3000);
@@ -1801,7 +1815,17 @@ static void run_job(job *j) {
     int tb_relinks = 0;
     int total_attempts = 0;
     static const int retry_delays_s[] = {3, 10, 20, 40, 60, 60};
+    unsigned wake_epoch = httpd_wakes();
     for (int attempt = 0; attempt < 7 && total_attempts < 50; attempt++, total_attempts++) {
+        if (httpd_wakes() != wake_epoch) {
+            // Rest mode ended the connections and the server's session with them. Start the retries over, and
+            // drop the direct link held so far: the next attempt asks the service for a new one (the old address
+            // may have expired or changed meanwhile) instead of trying it first.
+            wake_epoch = httpd_wakes();
+            attempt = 0, total_attempts = 0;
+            if (is_rd) forget_direct(j);
+            plat_log("job %d: the console was in rest mode, asking for a new link and trying again", j->id);
+        }
         if (attempt) {
             int idx = attempt - 1;
             int n_delays = (int)(sizeof retry_delays_s / sizeof *retry_delays_s);
@@ -1813,7 +1837,7 @@ static void run_job(job *j) {
             snprintf(j->note, sizeof j->note, "%s — retrying in %ds...", j->err[0] ? j->err : "retrying",
                      wait_ms >= 1000 ? wait_ms / 1000 : 1);
             pthread_mutex_unlock(&g_lock);
-            sleep_job_ms(j, wait_ms);
+            sleep_job_net(j, wait_ms);
             pthread_mutex_lock(&g_lock);
             j->note[0] = 0;
             pthread_mutex_unlock(&g_lock);
@@ -1945,12 +1969,18 @@ void dl_init(int workers) {
 
 int dl_add(const char *kind, long long item_id, long long file_id, const char *url, const char *folder,
            const char *subdir, const char *name, char *err, size_t errlen) {
-    int is_rd = !strcmp(kind, "rd") || !strcmp(kind, "ad"), is_url = !strcmp(kind, "url") || is_rd;
+    int is_pmfile = !strcmp(kind, "pmfile"),
+        is_rd = !strcmp(kind, "rd") || !strcmp(kind, "pm") || is_pmfile, is_url = !strcmp(kind, "url") || is_rd;
     if (!is_url && strcmp(kind, "torrents") && strcmp(kind, "webdl") && strcmp(kind, "usenet")) {
         snprintf(err, errlen, "unknown kind");
         return -1;
     }
-    if (is_url && (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)))) {
+    if (is_pmfile) { // the id of a file in Premiumize's cloud
+        if (!url || !url[0] || strlen(url) > 128 || strspn(url, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(url)) {
+            snprintf(err, errlen, "bad file id");
+            return -1;
+        }
+    } else if (is_url && (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)))) {
         snprintf(err, errlen, "the link must start with http:// or https://");
         return -1;
     }

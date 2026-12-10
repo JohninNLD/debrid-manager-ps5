@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock TorBox and Real-Debrid APIs plus a file server with HTTP Range support, for testing on the PC.
+"""Mock TorBox, Real-Debrid and Premiumize APIs plus a file server with HTTP Range support, for testing on the PC.
 
     mock_torbox.py [PORT]
 
@@ -9,9 +9,21 @@ Real-Debrid (same shapes as https://api.real-debrid.com/rest/1.0) under /rest/1.
 torrents/info/<id>, downloads, unrestrict/link. Token "rd-test-token". Direct links /rdfile/<issued>/<size>/<name>
 expire after RD["ttl"] seconds (403). /control?rd_ttl=N&rd_429=N sets the link lifetime and makes the next N API calls
 answer 429; /control/stats gives counts of unrestrict calls per link.
-AllDebrid (same shapes as https://api.alldebrid.com) under /v4 and /v4.1: user, magnet/status, magnet/files,
-user/links, user/history, link/unlock, link/delayed. Key "ad-test-key-1". Direct links /adfile/<size>/<name>.
-/control/stats also counts unlock calls per link.
+Premiumize (same shapes as https://www.premiumize.me/api) under /api: account/info, folder/list, item/details,
+transfer/list, transfer/directdl; its sign-in under /token. Tokens in PM_TOKENS (at first "pm-test-token").
+Direct links /pmfile/<size>/<name>.
+
+Signing in with a device code (the only way the app accepts a key):
+  TorBox:      GET /v1/api/user/auth/device/start, POST /v1/api/user/auth/device/token (JSON body)
+  Real-Debrid: GET /oauth/v2/device/code, GET /oauth/v2/device/credentials, POST /oauth/v2/token
+  Premiumize:  POST /token (response_type=device_code, then grant_type=device_code)
+A sign-in's polls answer "not yet" until /control?<tb|rd|pm>_signin=approved (then the key or the tokens are
+handed out), =denied, =expired or =slow_down; /control?<tb|rd|pm>_signin_fail=1 makes asking for a code fail.
+/control?tb_signin_evil=1 makes TorBox's "complete" address a foreign one carrying the device code (the app must
+not show it). /control?rd_expire=1 invalidates every Real-Debrid access token (the app then refreshes);
+/control?rd_deny_refresh=1 makes that refresh refused; /control?rd_unrestrict_down=N makes the next N
+unrestrict calls fail with a 503.
+/control/stats gives counts of calls per link, of refreshes and the app name TorBox was shown.
 Update check: /repos/<owner>/<repo>/releases/latest answers tag RELEASE["tag"] (/control?release=vX.Y.Z sets it).
 Files: /files/<size>[?norange=1][&drop=<bytes>][&rate=<bytes/s>] serve <size> bytes whose byte i is i % 251.
   norange: ignore Range headers;  drop: close each connection after that many bytes (tests resume);
@@ -123,28 +135,50 @@ RD_HISTORY = [{"id": "D1", "filename": "history.iso", "mimeType": "application/o
                "generated": "2026-11-20T10:00:00.000Z"}]
 
 
-AD_KEY = "ad-test-key-1"
-ADL = "https://alldebrid.com/f/"
-AD = {"unlock": {}, "delayed": {}}
-# link -> (file name, size, delayed polls before ready, extra query for the direct link)
-AD_LINKS = {
-    ADL + "MOVIE": ("movie.mkv", 20 * MIB, 0, ""),
-    ADL + "TRAILER": ("trailer.mp4", 4 * MIB, 2, ""),
-    "https://1fichier.com/?SAVED": ("saved.bin", 6 * MIB, 0, ""),
+RD_TOKEN = "rd-test-token"
+RD["access"] = {RD_TOKEN}
+RD["refresh"] = 0
+RD_OAUTH = {"issued": 0}
+
+# What the polls of each sign-in answer until /control changes it, and whether asking for a code fails.
+SIGN = {"tb": "pending", "rd": "pending", "pm": "pending"}
+SIGN_FAIL = {"tb": 0, "rd": 0, "pm": 0}
+SIGN_EXTRA = {"tb_evil": 0, "app": ""}
+TB_DEVICE = "tb-device-secret-1"
+RD_DEVICE = "rd-device-secret-1"
+RD_CLIENT = ("rd-client-1", "rd-secret-1")
+PM_CLIENT = "pm-client-1"
+PM_DEVICE = "pm-device-secret-1"
+
+PM_TOKENS = {"pm-test-token"}
+PM = {"directdl": {}}
+PML = "https://1fichier.com/?PM"
+# hoster link -> [(path, size)] of what Premiumize would download for it
+PM_HLINKS = {
+    PML + "OVIE": [("Movie Pack/movie.mkv", 20 * MIB), ("Movie Pack/Extras/trailer.mp4", 4 * MIB)],
+    PML + "AME": [("game.pkg", 16 * MIB)],
 }
-AD_MAGNETS = [
-    {"id": 11, "filename": "Movie Pack", "size": 24 * MIB, "status": "Ready", "statusCode": 4, "downloaded": 24 * MIB,
-     "uploaded": 0, "seeders": 0, "downloadSpeed": 0, "uploadSpeed": 0, "uploadDate": 1764000000,
-     "completionDate": 1764000600},
-    {"id": 12, "filename": "Still going", "size": 10 * MIB, "status": "Downloading", "statusCode": 1,
-     "downloaded": 5 * MIB, "uploaded": 0, "seeders": 3, "downloadSpeed": 1000, "uploadSpeed": 0,
-     "uploadDate": 1764100000, "completionDate": 0},
+# file id -> (name, size)
+PM_FILES = {"f1": ("movie.mkv", 20 * MIB), "f2": ("game.pkg", 16 * MIB), "f3": ("trailer.mp4", 4 * MIB)}
+# folder id -> [("folder" or "file", id, name)]
+PM_FOLDERS = {
+    "": [("folder", "fpack", "Movie Pack"), ("file", "f1", "movie.mkv"), ("file", "f2", "game.pkg")],
+    "fpack": [("file", "f3", "trailer.mp4")],
+}
+PM_FOLDERS["root"] = PM_FOLDERS[""]
+PM_TRANSFERS = [
+    {"id": "t1", "name": "Movie Pack", "status": "finished", "progress": 1.0, "message": "", "folder_id": "fpack",
+     "file_id": None, "created_at": 1764000000},
+    {"id": "t2", "name": "movie.mkv", "status": "finished", "progress": 1.0, "message": "", "folder_id": "root",
+     "file_id": "f1", "created_at": 1764100000},
+    {"id": "t3", "name": "Busy", "status": "running", "progress": 0.42, "message": "Downloading from server",
+     "folder_id": None, "file_id": None, "created_at": 1764200000},
+    {"id": "t4", "name": "Broken", "status": "error", "progress": 0.0, "message": "Host error", "folder_id": None,
+     "file_id": None, "created_at": 1764300000},
 ]
-AD_FILES = {11: [{"n": "Movie Pack", "e": [{"n": "movie.mkv", "s": 20 * MIB, "l": ADL + "MOVIE"},
-                                           {"n": "Extras", "e": [{"n": "trailer.mp4", "s": 4 * MIB, "l": ADL + "TRAILER"}]}]}]}
-AD_SAVED = [{"link": "https://1fichier.com/?SAVED", "filename": "saved.bin", "size": 6 * MIB, "date": 1764200000,
-             "host": "1fichier"}]
 RELEASE = {"tag": "v9.9.9"}
+
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -173,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
             RD["429"] -= 1
             return self.rd_fail(429, "too_many_requests", 34)
         auth = self.headers.get("Authorization", "")
-        if auth != "Bearer " + RD_TOKEN:
+        if not auth.startswith("Bearer ") or auth[7:] not in RD["access"]:
             return self.rd_fail(401, "bad_token", 8)
         if method == "GET" and path == "user":
             return self.send_json(200, {"id": 7, "username": "rdtester", "email": "rd@example.com", "points": 10,
@@ -202,6 +236,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "unrestrict/link":
             link = form.get("link", "")
             RD["unrestrict"][link] = RD["unrestrict"].get(link, 0) + 1
+            if RD.get("unrestrict_down", 0) > 0: # the service is unreachable for now: not the link's fault
+                RD["unrestrict_down"] -= 1
+                return self.rd_fail(503, "service_unavailable", 25)
             if link.startswith("https://unsupported.example/"):
                 return self.rd_fail(503, "hoster_unsupported", 16)
             if link not in RD_LINKS:
@@ -215,69 +252,171 @@ class Handler(BaseHTTPRequestHandler):
                                         "streamable": 0})
         return self.rd_fail(404, "unknown_method", 3)
 
-    def ad_ok(self, data):
-        self.send_json(200, {"status": "success", "data": data})
+    def pm_ok(self, obj):
+        self.send_json(200, dict({"status": "success"}, **obj))
 
-    def ad_fail(self, code, message):
-        self.send_json(200, {"status": "error", "error": {"code": code, "message": message}})
+    def pm_fail(self, code, message, http=200):
+        self.send_json(http, {"status": "error", "code": code, "message": message})
 
-    def ad_api(self, path, form):
-        if self.headers.get("Authorization", "") != "Bearer " + AD_KEY:
-            return self.ad_fail("AUTH_BAD_APIKEY", "The auth apikey is invalid")
-        if path == "/v4/user":
-            return self.ad_ok({"user": {"username": "adtester", "email": "ad@example.com", "isPremium": True,
-                                        "isSubscribed": False, "isTrial": False, "premiumUntil": 1800000000,
-                                        "lang": "en", "fidelityPoints": 0}})
-        if path == "/v4.1/magnet/status":
-            return self.ad_ok({"magnets": AD_MAGNETS})
-        if path == "/v4/magnet/files":
-            out = []
-            for i in form.get("id[]", []):
-                files = AD_FILES.get(int(i)) if i.isdigit() else None
-                out.append({"id": i, "files": files} if files else
-                           {"id": i, "error": {"code": "MAGNET_INVALID_ID", "message": "This magnet ID does not exists"}})
-            return self.ad_ok({"magnets": out})
-        if path == "/v4/user/links":
-            return self.ad_ok({"links": AD_SAVED})
-        if path == "/v4/user/history":
-            return self.ad_ok({"links": []})
-        if path == "/v4/link/unlock":
-            link = (form.get("link") or [""])[0]
-            AD["unlock"][link] = AD["unlock"].get(link, 0) + 1
-            if link.startswith("https://unsupported.example/"):
-                return self.ad_fail("LINK_HOST_NOT_SUPPORTED", "This host or link is not supported")
-            if link not in AD_LINKS:
-                return self.ad_fail("LINK_DOWN", "This link is not available on the file hoster website")
-            name, size, polls, extra = AD_LINKS[link]
-            direct = "http://%s/adfile/%d/%s%s" % (self.headers.get("Host"), size, name, extra)
-            if polls:
-                did = 700 + len(AD["delayed"])
-                AD["delayed"][did] = [polls, direct]
-                return self.ad_ok({"link": "", "filename": name, "host": "example", "filesize": size, "id": "g1",
-                                   "delayed": did})
-            return self.ad_ok({"link": direct, "filename": name, "host": "example", "filesize": size, "id": "g1",
-                               "streams": [], "paws": False})
-        if path == "/v4/link/delayed":
-            did = int((form.get("id") or ["0"])[0])
-            if did not in AD["delayed"]:
-                return self.ad_fail("DELAYED_INVALID_ID", "This delayed ID is invalid")
-            entry = AD["delayed"][did]
-            if entry[0] > 0:
-                entry[0] -= 1
-                return self.ad_ok({"status": 1, "time_left": 5})
-            return self.ad_ok({"status": 2, "time_left": 0, "link": entry[1]})
-        return self.send_json(404, {"status": "error", "error": {"code": "404", "message": "Endpoint doesn't exist"}})
+    # The body of a POST: {value by field}, and the same as lists. A JSON body gives the JSON object.
+    def read_body(self):
+        n = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(n).decode()
+        if "json" in self.headers.get("Content-Type", ""):
+            return json.loads(raw or "{}"), {}
+        parsed = parse_qs(raw)
+        return {k: v[0] for k, v in parsed.items()}, parsed
+
+    # ---------- signing in with a device code ----------
+    # TorBox: the code to show, then (POST, JSON) the key once SIGN["tb"] is "approved".
+    def tb_signin_get(self, ep, q):
+        if ep != "user/auth/device/start":
+            return self.fail(404, "ENDPOINT_NOT_FOUND", "Endpoint not found.")
+        SIGN_EXTRA["app"] = q.get("app", "")
+        if SIGN_FAIL["tb"]:
+            return self.fail(500, "SERVER_ERROR", "Something went wrong.")
+        app = q.get("app", "")
+        code = "123456"
+        complete = "https://torbox.app/oauth/device?app=%s&code=%s" % (app, code)
+        if SIGN_EXTRA["tb_evil"]: # a foreign page that carries the device code: the app must not show it
+            complete = "https://evil.example/link?c=%s" % TB_DEVICE
+        return self.send_json(200, {
+            "success": True, "error": None, "detail": "Successfully created your device code authorization.",
+            "data": {"device_code": TB_DEVICE, "code": code, "interval": 5, "expires_in": 600,
+                     "verification_url": "https://torbox.app/oauth/device?app=%s" % app,
+                     "verification_url_complete": complete, "friendly_verification_url": "https://tor.box/link"}})
+
+    def tb_signin_token(self, body):
+        if body.get("device_code") != TB_DEVICE:
+            return self.fail(404, "ITEM_NOT_FOUND", "The item you queried cannot be found.")
+        state = SIGN["tb"]
+        if state == "approved":
+            return self.send_json(200, {"success": True, "error": None, "detail": "ok", "data": KEY})
+        if state == "expired":
+            return self.fail(404, "ITEM_NOT_FOUND", "The item you queried cannot be found.")
+        if state == "denied":
+            return self.fail(400, "ACCESS_DENIED", "The user denied the request.")
+        if state == "slow_down":
+            return self.fail(429, "RATE_LIMIT", "Slow down.")
+        return self.fail(400, "DEVICE_CODE_NOT_USED", "The user has not authorized this device code yet. Keep polling.")
+
+    # Real-Debrid: the codes; the user's own OAuth client once approved; then a token (or a new one for a refresh).
+    def rd_signin(self, method, path, form):
+        if path == "device/code":
+            if SIGN_FAIL["rd"]:
+                return self.rd_fail(503, "service_unavailable", 25)
+            return self.send_json(200, {
+                "device_code": RD_DEVICE, "user_code": "AB12C", "interval": 5, "expires_in": 900,
+                "verification_url": "https://real-debrid.com/device",
+                "direct_verification_url": "https://real-debrid.com/authorize?client_id=X&device_id=%s" % RD_DEVICE})
+        if path == "device/credentials":
+            if form.get("code") != RD_DEVICE:
+                return self.rd_fail(404, "unknown_ressource", 7)
+            if SIGN["rd"] != "approved": # seen on the service while the code waits
+                return self.send_json(403, {"error": None, "error_code": None})
+            return self.send_json(200, {"client_id": RD_CLIENT[0], "client_secret": RD_CLIENT[1]})
+        if path == "token":
+            if form.get("client_id") != RD_CLIENT[0] or form.get("client_secret") != RD_CLIENT[1]:
+                return self.rd_fail(403, "bad_client", 12)
+            if form.get("code") == RD_DEVICE: # the sign-in itself
+                if SIGN["rd"] != "approved":
+                    return self.rd_fail(400, "bad_token", 8)
+            else: # a refresh: with the last refresh token issued
+                if form.get("code") != "rd-refresh-%d" % RD_OAUTH["issued"]: # the last one issued
+                    return self.rd_fail(400, "bad_token", 8)
+                RD["refresh"] += 1
+                if RD.get("deny_refresh"):
+                    return self.rd_fail(400, "bad_token", 8)
+            RD_OAUTH["issued"] += 1
+            RD["access"].add("rd-access-%d" % RD_OAUTH["issued"])
+            return self.send_json(200, {"access_token": "rd-access-%d" % RD_OAUTH["issued"],
+                                        "refresh_token": "rd-refresh-%d" % RD_OAUTH["issued"],
+                                        "expires_in": 3600, "token_type": "Bearer"})
+        return self.rd_fail(404, "unknown_method", 3)
+
+    # Premiumize: the codes, then the access token once approved. The client ID must be the build's.
+    def pm_signin(self, form):
+        if form.get("response_type") == "device_code":
+            if SIGN_FAIL["pm"] or form.get("client_id") != PM_CLIENT:
+                return self.send_json(400, {"error": "invalid_client", "error_description": "Wrong client"})
+            return self.send_json(200, {"verification_uri": "https://www.premiumize.me/device", "user_code": "PMAB-1234",
+                                        "device_code": PM_DEVICE, "expires_in": 600, "interval": 5})
+        if form.get("grant_type") == "device_code":
+            if form.get("code") != PM_DEVICE or form.get("client_id") != PM_CLIENT:
+                return self.send_json(400, {"error": "invalid_grant"})
+            state = SIGN["pm"]
+            if state == "approved":
+                PM_TOKENS.add("pm-test-token")
+                return self.send_json(200, {"access_token": "pm-test-token", "token_type": "Bearer", "expires_in": 3600,
+                                            "scope": "full"})
+            if state in ("denied", "expired"):
+                return self.send_json(400, {"error": "access_denied" if state == "denied" else "invalid_grant"})
+            if state == "slow_down":
+                return self.send_json(400, {"error": "slow_down"})
+            return self.send_json(400, {"error": "authorization_pending"})
+        return self.send_json(400, {"error": "unsupported_grant_type"})
+
+    # ---------- Premiumize's API ----------
+    def pm_api(self, method, path, q, form):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or auth[7:] not in PM_TOKENS:
+            return self.pm_fail("authentication_failed", "You are not logged in.", 401)
+        host = "http://%s" % self.headers.get("Host")
+        if path == "/api/account/info":
+            return self.pm_ok({"customer_id": "1234567", "premium_until": 1893456000, "limit_used": 0.42,
+                               "booster_points": 0})
+        if path == "/api/folder/list":
+            fid = q.get("id", "")
+            if fid not in PM_FOLDERS:
+                return self.pm_fail("not_found", "Folder not found.")
+            content = []
+            for kind, i, name in PM_FOLDERS[fid]:
+                entry = {"id": i, "name": name, "type": kind, "created_at": 1764000000}
+                if kind == "file":
+                    entry.update({"size": PM_FILES[i][1], "mime_type": "video/x-matroska",
+                                   "link": "%s/pmfile/%d/%s" % (host, PM_FILES[i][1], name)})
+                content.append(entry)
+            root = fid in ("", "root")
+            out = {"name": "My Files" if root else "Movie Pack", "parent_id": None, "folder_id": fid}
+            if q.get("includebreadcrumbs") == "true":
+                out["breadcrumbs"] = [{"id": "root", "name": "My Files"}] + (
+                    [] if root else [{"id": "fpack", "name": "Movie Pack"}])
+            out["content"] = content
+            return self.pm_ok(out)
+        if path == "/api/item/details":
+            i = q.get("id", "")
+            if i not in PM_FILES:
+                return self.pm_fail("not_found", "File not found.")
+            name, size = PM_FILES[i]
+            return self.pm_ok({"id": i, "name": name, "size": size, "created_at": 1764000000, "folder_id": "root",
+                               "mime_type": "video/x-matroska", "link": "%s/pmfile/%d/%s" % (host, PM_FILES[i][1], name)})
+        if path == "/api/transfer/list":
+            return self.pm_ok({"transfers": PM_TRANSFERS})
+        if path == "/api/transfer/directdl":
+            src = form.get("src", "")
+            PM["directdl"][src] = PM["directdl"].get(src, 0) + 1
+            if src.startswith("https://unsupported.example/"):
+                return self.pm_fail("service_unsupported", "This host is not supported.")
+            if src not in PM_HLINKS:
+                return self.pm_fail("service_down", "The host is down.")
+            return self.pm_ok({"content": [{"path": p, "size": sz, "link": "%s/pmfile/%d/%s" % (host, sz, p.split("/")[-1])}
+                                          for p, sz in PM_HLINKS[src]]})
+        return self.pm_fail("not_found", "Unknown endpoint.", 404)
 
     def do_POST(self):
         u = urlparse(self.path)
-        n = int(self.headers.get("Content-Length", 0))
-        raw = parse_qs(self.rfile.read(n).decode())
-        form = {k: v[0] for k, v in raw.items()}
+        form, raw = self.read_body()
         if u.path.startswith("/rest/1.0/"):
             return self.rd_api("POST", u.path[len("/rest/1.0/"):], {}, form)
-        if u.path.startswith("/v4/") or u.path.startswith("/v4.1/"):
-            return self.ad_api(u.path, raw)
-        self.fail(404, "ENDPOINT_NOT_FOUND", "Endpoint not found.")
+        if u.path.startswith("/oauth/v2/"):
+            return self.rd_signin("POST", u.path[len("/oauth/v2/"):], form)
+        if u.path == "/token":
+            return self.pm_signin(form)
+        if u.path.startswith("/api/"):
+            return self.pm_api("POST", u.path, parse_qs(u.query), form)
+        if u.path == "/v1/api/user/auth/device/token":
+            return self.tb_signin_token(form)
+
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -286,15 +425,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_file(u.path, q)
         if u.path.startswith("/rest/1.0/"):
             return self.rd_api("GET", u.path[len("/rest/1.0/"):], q, {})
-        if u.path.startswith("/v4/") or u.path.startswith("/v4.1/"):
-            return self.ad_api(u.path, parse_qs(u.query))
+        if u.path.startswith("/oauth/v2/"):
+            return self.rd_signin("GET", u.path[len("/oauth/v2/"):], q)
+        if u.path.startswith("/api/"):
+            return self.pm_api("GET", u.path, q, {})
+        if u.path == "/v1/api/user/auth/device/start":
+            return self.tb_signin_get(u.path[len("/v1/api/"):], q)
         if re.match(r"^/repos/[^/]+/[^/]+/releases/latest$", u.path):
             if not RELEASE["tag"]:
                 return self.send_json(404, {"message": "Not Found"})
-            return self.send_json(200, {"tag_name": RELEASE["tag"], "name": "TorBox for PS5 " + RELEASE["tag"],
+            return self.send_json(200, {"tag_name": RELEASE["tag"], "name": "Debrid Manager for PS5 " + RELEASE["tag"],
                                         "html_url": "https://github.com/example/torbox-ps5/releases/tag/" + RELEASE["tag"],
                                         "published_at": "2026-12-01T00:00:00Z", "assets": []})
-        m = re.match(r"^/adfile/(\d+)/", u.path)
+        m = re.match(r"^/pmfile/(\d+)/", u.path)
         if m:
             return self.serve_file("/files/" + m.group(1), q)
         if u.path == "/control":
@@ -307,10 +450,24 @@ class Handler(BaseHTTPRequestHandler):
             if "once_200" in q:
                 with ACTIVE_LOCK:
                     ONCE_200.add(q["once_200"])
+            for service in ("tb", "rd", "pm"):
+                if service + "_signin" in q:
+                    SIGN[service] = q[service + "_signin"]
+                if service + "_signin_fail" in q:
+                    SIGN_FAIL[service] = int(q[service + "_signin_fail"])
+            if "tb_signin_evil" in q:
+                SIGN_EXTRA["tb_evil"] = int(q["tb_signin_evil"])
+            if "rd_expire" in q:
+                RD["access"].clear()
+            if "rd_unrestrict_down" in q:
+                RD["unrestrict_down"] = int(q["rd_unrestrict_down"])
+            if "rd_deny_refresh" in q:
+                RD["deny_refresh"] = int(q["rd_deny_refresh"])
             return self.send_json(200, {"ok": True})
         if u.path == "/control/stats":
             return self.send_json(200, {"unrestrict": RD["unrestrict"], "tb_requestdl": TB_REQUESTDL,
-                                        "ad_unlock": AD["unlock"]})
+                                        "pm_directdl": PM["directdl"], "rd_refresh": RD["refresh"],
+                                         "rd_access": sorted(RD["access"]), "tb_app": SIGN_EXTRA["app"]})
         m = re.match(r"^/rdfile/(\d+)/(\d+)/", u.path)
         if m:
             if time.time() - int(m.group(1)) > RD["ttl"]:

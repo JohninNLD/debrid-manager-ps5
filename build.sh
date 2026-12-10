@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Builds TorBox for PS5.
+# Builds Debrid Manager for PS5.
 #
-#   ./build.sh host      Linux build for testing on the PC        -> build/host/torbox-ps5
-#   ./build.sh payload   PS5 payload for elfldr (port 9021)       -> build/torbox-ps5.elf
-#   ./build.sh title     PS5 title (home-screen tile) PPSA97630   -> build/PPSA97630/
-#   ./build.sh package   payload + title + README in a zip        -> build/torbox-ps5-<version>.zip
+#   ./build.sh host      Linux build for testing on the PC        -> build/host/debrid-manager
+#   ./build.sh payload   PS5 payload for elfldr (port 9021)       -> build/debrid-manager.elf
+#   ./build.sh package   payload + README in a zip               -> build/debrid-manager-<version>.zip
 #   ./build.sh all       all of the above
 #
 # Toolchains are used where they are (read-only, not copied into this repo):
@@ -13,6 +12,8 @@
 #   PS5_HOMEBREW     libcurl/OpenSSL for the payload (default $PS5_PAYLOAD_SDK/target/user/homebrew)
 #   CA_BUNDLE        CA certificates to embed       (default /etc/ssl/certs/ca-certificates.crt, else /etc/ssl/cert.pem)
 #   HOST_CURL        libcurl prefix for the host build (default: linuxbrew's or Homebrew's, else the system's)
+#   PREMIUMIZE_CLIENT_ID   this app's Premiumize OAuth client ID for its sign-in (else PREMIUMIZE_CLIENT_ID in
+#                    ../PS5VR/.env); only the client ID is used
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 deps=${PS5_DEPS:-$(cd -- "$here/.." && pwd)/deps}
@@ -26,6 +27,17 @@ else
 fi
 out=$here/build
 version=$(sed -n 's/^#define APP_VERSION "\(.*\)"/\1/p' "$here/src/app.h")
+
+# Premiumize's sign-in needs this app's OAuth client ID (not the client secret, which is never used here):
+# PREMIUMIZE_CLIENT_ID in the environment, or else PREMIUMIZE_CLIENT_ID in ../PS5VR/.env. It is a build setting,
+# not part of the repository. Without it Premiumize cannot be signed in to (the other services are not affected).
+pm_id=${PREMIUMIZE_CLIENT_ID:-${DEBRID_PM_CLIENT_ID:-}}
+if [[ -z $pm_id && -f $here/../PS5VR/.env ]]; then
+    pm_id=$(sed -n 's/^[[:space:]]*PREMIUMIZE_CLIENT_ID[[:space:]]*=[[:space:]]*//p' "$here/../PS5VR/.env" | head -n 1)
+    pm_id=$(printf '%s' "$pm_id" | tr -d -c 'A-Za-z0-9_-') # drop a quote, spaces or a CR around it
+fi
+pm_define=(-DPM_CLIENT_ID="\"$pm_id\"")
+[[ -n $pm_id ]] || echo "warning: no Premiumize client ID (PREMIUMIZE_CLIENT_ID or ../PS5VR/.env): Premiumize cannot be signed in to" >&2
 srcs=("$here"/src/*.c)
 warn=(-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-format-truncation -Wno-unknown-warning-option)
 
@@ -48,9 +60,9 @@ build_host() {
         ldflags=(-L"$curl/lib" -Wl,-rpath,"$curl/lib" -lcurl -lpthread)
     fi
     mkdir -p "$out/host"
-    cc -O2 -g "${warn[@]}" -I"$here/src" "${cflags[@]}" "${srcs[@]}" "$out/gen/assets.c" \
-        "${ldflags[@]}" -o "$out/host/torbox-ps5"
-    echo "host: $out/host/torbox-ps5"
+    cc -O2 -g "${warn[@]}" "${pm_define[@]}" -I"$here/src" "${cflags[@]}" "${srcs[@]}" "$out/gen/assets.c" \
+        "${ldflags[@]}" -o "$out/host/debrid-manager"
+    echo "host: $out/host/debrid-manager"
 }
 
 build_payload() {
@@ -60,35 +72,29 @@ build_payload() {
     for llvm in /opt/homebrew/opt/llvm@18/bin /usr/local/opt/llvm@18/bin; do
         if [[ -d $llvm ]]; then ppath="$llvm:$ppath"; break; fi
     done
-    PATH=$ppath PS5_PAYLOAD_SDK=$sdk "$sdk/bin/prospero-clang" -O2 "${warn[@]}" -DCURL_STATICLIB -I"$here/src" -I"$hb/include" \
+    PATH=$ppath PS5_PAYLOAD_SDK=$sdk "$sdk/bin/prospero-clang" -O2 "${warn[@]}" "${pm_define[@]}" -DCURL_STATICLIB -I"$here/src" -I"$hb/include" \
         "${srcs[@]}" "$out/gen/assets.c" -L"$hb/lib" -lcurl -lpsl -lssl -lcrypto -lzstd -lz -lpthread \
-        -o "$out/torbox-ps5.elf"
-    PATH=$ppath "$sdk/bin/llvm-strip" --strip-debug "$out/torbox-ps5.elf" 2>/dev/null || true
-    echo "payload: $out/torbox-ps5.elf ($(wc -c < "$out/torbox-ps5.elf" | tr -d ' ') bytes)"
-}
-
-build_title() {
-    bash "$here/title/build_title.sh" "$out"
+        -Wl,--no-as-needed -lSceNetCtl -lSceUserService -lSceSystemService -lSceAppInstUtil -Wl,--as-needed \
+        -o "$out/debrid-manager.elf"
+    PATH=$ppath "$sdk/bin/llvm-strip" --strip-debug "$out/debrid-manager.elf" 2>/dev/null || true
+    echo "payload: $out/debrid-manager.elf ($(wc -c < "$out/debrid-manager.elf" | tr -d ' ') bytes)"
 }
 
 package() {
-    [[ -f $out/torbox-ps5.elf ]] || build_payload
-    [[ -f $out/PPSA97630/eboot.bin ]] || build_title
-    local pkg=$out/torbox-ps5-$version
+    [[ -f $out/debrid-manager.elf ]] || build_payload
+    local pkg=$out/debrid-manager-$version
     rm -rf "$pkg" "$pkg.zip"
     mkdir -p "$pkg"
-    cp "$out/torbox-ps5.elf" "$pkg/"
-    cp -r "$out/PPSA97630" "$pkg/"
+    cp "$out/debrid-manager.elf" "$pkg/"
     cp "$here/README.md" "$pkg/"
-    (cd "$out" && python3 -I -m zipfile -c "torbox-ps5-$version.zip" "torbox-ps5-$version")
+    (cd "$out" && python3 -I -m zipfile -c "debrid-manager-$version.zip" "debrid-manager-$version")
     echo "package: $pkg.zip"
 }
 
 case ${1:-all} in
 host) build_host ;;
 payload) build_payload ;;
-title) build_title ;;
 package) package ;;
-all) build_host && build_payload && build_title && package ;;
-*) echo "usage: $0 host|payload|title|package|all" >&2; exit 2 ;;
+all) build_host && build_payload && package ;;
+*) echo "usage: $0 host|payload|package|all" >&2; exit 2 ;;
 esac

@@ -1,32 +1,33 @@
-// TorBox for PS5 web UI. Talks only to the console; the console talks to TorBox, Real-Debrid and AllDebrid.
+// Debrid Manager for PS5 web UI. Talks only to the console; the console talks to TorBox, Real-Debrid and Premiumize.
 "use strict";
 
 const $ = (s) => document.querySelector(s);
 const PROVIDERS = {
   torbox: {
-    title: "TorBox", keyName: "API key",
-    help: "Paste your TorBox API key (torbox.app, Settings, API Key).",
+    title: "TorBox",
+    help: "You get a code to enter on torbox.app, or a QR code to scan with your phone. Once you approve it there, TorBox gives this console its own key.",
     tabs: [["torrents", "Torrents"], ["webdl", "Web"], ["usenet", "Usenet"]],
   },
   realdebrid: {
-    title: "Real-Debrid", keyName: "API token",
-    help: "Paste your Real-Debrid private API token (real-debrid.com/apitoken, while logged in there).",
+    title: "Real-Debrid",
+    help: "You get a code to enter on real-debrid.com/device, or a QR code to scan with your phone. Once you approve it there, Real-Debrid gives this console its own token.",
     tabs: [["rd-torrents", "Torrents"], ["rd-history", "History"]],
   },
-  alldebrid: {
-    title: "AllDebrid", keyName: "API key",
-    help: "Paste an AllDebrid API key (alldebrid.com/apikeys, while logged in there).",
-    tabs: [["ad-magnets", "Magnets"], ["ad-links", "Saved links"], ["ad-history", "History"]],
+  premiumize: {
+    title: "Premiumize",
+    help: "You get a code to enter on premiumize.me/device, or a QR code to scan with your phone. Once you approve it, Premiumize gives this console its own token.",
+    tabs: [["pm-cloud", "Cloud"], ["pm-transfers", "Transfers"]],
   },
 };
 function loadPref(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
 function savePref(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } }
 
-const hashProvider = location.hash.slice(1); // #torbox, #realdebrid or #alldebrid picks the service (bookmarks)
+const hashProvider = location.hash.slice(1); // #torbox, #realdebrid or #premiumize picks the service (bookmarks)
 const state = {
   provider: PROVIDERS[hashProvider] ? hashProvider : PROVIDERS[loadPref("provider", "")] ? loadPref("provider", "") : "torbox",
-  tab: { torbox: "torrents", realdebrid: "rd-torrents", alldebrid: "ad-magnets" },
-  lists: {}, open: new Set(), rdInfo: {}, adFiles: {}, status: null, jobs: [], installs: [], pollTimer: 0,
+  tab: { torbox: "torrents", realdebrid: "rd-torrents", premiumize: "pm-cloud" },
+  lists: {}, open: new Set(), rdInfo: {}, pmFiles: {}, pmPath: [], signin: {}, status: null, jobs: [], installs: [],
+  pollTimer: 0, signinTimer: 0,
   updateChecked: false,
 };
 
@@ -42,7 +43,7 @@ function el(tag, props, ...children) {
 }
 
 async function api(path, form) {
-  const opts = form ? { method: "POST", headers: { "X-TorBox-PS5": "1" }, body: new URLSearchParams(form) } : {};
+  const opts = form ? { method: "POST", headers: { "X-Debrid-Manager": "1" }, body: new URLSearchParams(form) } : {};
   let res;
   try { res = await fetch("/api/" + path, opts); } catch (e) { setConn(false); throw new Error("console not reachable"); }
   setConn(true);
@@ -102,6 +103,7 @@ async function loadStatus() {
   setConn(true);
   if (!$("#folder").value) $("#folder").value = loadPref("folder", state.status.default_folder);
   render();
+  pollSignin(state.provider);
   pollJobs();
   if (!state.updateChecked) { state.updateChecked = true; checkUpdate(false); }
 }
@@ -128,9 +130,9 @@ function accountText(id) {
     const prem = u.type === "premium";
     return "Logged in as " + u.name + " · " + (prem ? "premium" + (u.expires ? " until " + u.expires.slice(0, 10) : "") : u.type + " account (downloads need premium)");
   }
-  if (id === "alldebrid") {
+  if (id === "premiumize") {
     const until = u.premium_until > 0 ? " until " + new Date(u.premium_until * 1000).toISOString().slice(0, 10) : "";
-    return "Logged in as " + u.name + " · " + (u.premium ? "premium" + until : u.trial ? "trial account" : "free account (downloads need premium)");
+    return "Logged in as " + u.name + " · " + (u.premium ? "premium" + until : "free account (downloads need premium)");
   }
   return "Logged in as " + u.name + (u.expires ? " · plan until " + u.expires.slice(0, 10) : "");
 }
@@ -144,61 +146,119 @@ function render() {
   });
   if (!p.logged_in) {
     $("#login").classList.remove("hidden"); $("#app").classList.add("hidden");
-    $("#login-title").textContent = "Log in to " + P.title;
-    $("#login-help").textContent = P.help;
-    $("#key").placeholder = P.keyName;
+    $("#login-title").textContent = "Sign in to " + P.title;
+    $("#login-help").textContent = p.sign_in_available === false ?
+      P.title + " cannot be signed in to in this build (it needs this app's " + P.title + " client ID)." : P.help;
     $("#key-file").textContent = p.key_file;
-    $("#login-error").textContent = "";
+    renderSignin(state.signin[state.provider] || { phase: "idle" });
     return;
   }
   $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
   $("#account").textContent = P.title + ": " + accountText(state.provider) + " · " + s.mode + " " + s.version;
   $("#logout").textContent = "Log out of " + P.title;
-  const viaRd = s.providers.realdebrid.logged_in, viaAd = s.providers.alldebrid.logged_in;
-  $("#url-via-wrap").classList.toggle("hidden", !viaRd && !viaAd);
+  const viaRd = s.providers.realdebrid.logged_in, viaPm = s.providers.premiumize.logged_in;
+  $("#url-via-wrap").classList.toggle("hidden", !viaRd && !viaPm);
   $("#url-via").querySelector("[value=rd]").hidden = !viaRd;
-  $("#url-via").querySelector("[value=ad]").hidden = !viaAd;
-  $("#url-via").value = state.provider === "realdebrid" && viaRd ? "rd" : state.provider === "alldebrid" && viaAd ? "ad" :
-    viaRd ? "rd" : viaAd ? "ad" : "url";
+  $("#url-via").querySelector("[value=pm]").hidden = !viaPm;
+  $("#url-via").value = state.provider === "realdebrid" && viaRd ? "rd" : state.provider === "premiumize" && viaPm ? "pm" :
+    viaRd ? "rd" : viaPm ? "pm" : "url";
   $("#tabs").replaceChildren(...P.tabs.map(([id, label]) => el("button", { "data-tab": id, onclick: () => showTab(id) }, label)),
     el("button", { "data-tab": "downloads", onclick: () => showTab("downloads") }, "Downloads ", el("span", { id: "badge", class: "badge hidden" }, "0")));
   showTab(curTab());
   updateBadge();
 }
 
-$("#login-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const input = $("#key"), btn = ev.target.querySelector("button");
-  $("#login-error").textContent = "";
-  btn.disabled = true; btn.textContent = "Checking...";
-  try {
-    await api("login", { provider: state.provider, key: input.value.trim() });
-    input.value = "";
-    state.lists = {}; state.rdInfo = {}; state.adFiles = {};
-    await loadStatus();
-  } catch (e) {
-    $("#login-error").textContent = e.message;
-  } finally {
-    btn.disabled = false; btn.textContent = "Log in";
+// ---------- signing in with a device code ----------
+// The console asks the service for a code and waits for it to be approved; the page only shows how that goes.
+function drawQr(canvas, text) {
+  const qr = qrcodegen.QrCode.encodeText(text, qrcodegen.QrCode.Ecc.MEDIUM);
+  const n = qr.size, px = canvas.width, scale = Math.max(1, Math.floor(px / (n + 8))), off = Math.floor((px - scale * n) / 2);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, px, px);
+  ctx.fillStyle = "#000000";
+  for (let y = 0; y < n; y++)
+    for (let x = 0; x < n; x++)
+      if (qr.getModule(x, y)) ctx.fillRect(off + x * scale, off + y * scale, scale, scale);
+}
+
+const DEVICE_SITES = { torbox: "torbox.app", realdebrid: "real-debrid.com/device", premiumize: "premiumize.me/device" };
+
+function renderSignin(s) {
+  const waiting = s.phase === "starting" || s.phase === "waiting";
+  $("#signin-idle").classList.toggle("hidden", waiting);
+  $("#signin-wait").classList.toggle("hidden", !waiting);
+  clearTimeout(state.signinTimer); state.signinTimer = 0;
+  if (waiting) {
+    const P = PROVIDERS[state.provider];
+    $("#signin-code").textContent = s.phase === "waiting" ? s.user_code : "…";
+    const link = $("#signin-link"), url = s.verification_url;
+    if (url) {
+      link.href = url;
+      link.textContent = url.replace(/^https?:\/\/(www\.)?/, "");
+    } else {
+      link.removeAttribute("href");
+      link.textContent = DEVICE_SITES[state.provider];
+    }
+    $("#signin-status").textContent = s.phase === "waiting" ? "Waiting for you to approve it on " + P.title + "…" : "Asking " + P.title + " for a code…";
+    if (s.phase === "waiting" && url) {
+      try { drawQr($("#signin-qr"), url); } catch (e) {
+        $("#signin-status").textContent = "The QR code could not be drawn: open the address above and enter the code.";
+      }
+    }
+    state.signinTimer = setTimeout(() => pollSignin(state.provider), 2000);
+    return;
   }
+  $("#signin-start").textContent = "Sign in with " + PROVIDERS[state.provider].title;
+  $("#signin-start").disabled = state.provider === "premiumize" && !(state.status && state.status.providers.premiumize.sign_in_available);
+  $("#signin-message").textContent = s.phase === "failed" && s.message ? s.message : "";
+}
+
+async function pollSignin(provider) {
+  clearTimeout(state.signinTimer); state.signinTimer = 0;
+  let s;
+  try { s = await api("signin?provider=" + provider); } catch (e) { return; } // console offline: loadStatus() tries again
+  state.signin[provider] = s;
+  if (s.logged_in) {
+    // Reload only when this sign-in has just finished. loadStatus() asks here again each time, so reloading for a
+    // service the page already shows as signed in would loop without end.
+    if (state.status && state.status.providers[provider].logged_in) return;
+    state.lists = {}; state.rdInfo = {}; state.pmFiles = {}; state.pmPath = [];
+    return loadStatus();
+  }
+  if (state.provider === provider) renderSignin(s);
+  else if (s.phase === "starting" || s.phase === "waiting")
+    state.signinTimer = setTimeout(() => pollSignin(provider), 2000);
+}
+
+$("#signin-start").addEventListener("click", async () => {
+  const provider = state.provider;
+  try {
+    state.signin[provider] = await api("signin", { provider });
+  } catch (e) {
+    state.signin[provider] = { phase: "idle" };
+    $("#signin-message").textContent = e.message;
+    return;
+  }
+  render();
+});
+
+$("#signin-cancel").addEventListener("click", async () => {
+  clearTimeout(state.signinTimer); state.signinTimer = 0;
+  state.signin[state.provider] = { phase: "idle" };
+  await api("signin/cancel", { provider: state.provider }).catch((e) => toast(e.message));
+  render();
 });
 
 $("#logout").addEventListener("click", async () => {
   const P = PROVIDERS[state.provider];
-  if (!confirm("Log out of " + P.title + " and delete its stored " + P.keyName + " from the console?")) return;
+  if (!confirm("Log out of " + P.title + " and delete its stored key from the console?")) return;
+  clearTimeout(state.signinTimer); state.signinTimer = 0;
+  state.signin[state.provider] = { phase: "idle" };
   await api("logout", { provider: state.provider }).catch((e) => toast(e.message));
   for (const [tab] of P.tabs) delete state.lists[tab];
-  state.rdInfo = {}; state.adFiles = {};
+  state.rdInfo = {}; state.pmFiles = {}; state.pmPath = [];
   loadStatus();
-});
-
-$("#quit").addEventListener("click", async () => {
-  const active = state.jobs.filter((j) => ["queued", "starting", "downloading"].includes(j.state)).length;
-  if (!confirm("Stop the server on the console?" + (active ? " " + active + " download(s) stop too and resume next time." : "") +
-      "\nYou need to start the app again to use this page.")) return;
-  await api("quit", {}).catch(() => {});
-  toast("Server stopped");
-  setConn(false);
 });
 
 // ---------- tabs and lists ----------
@@ -213,19 +273,21 @@ function showTab(tab) {
   else loadList(false);
 }
 
-// Real-Debrid lists come in pages; a list keeps {items, total, page}.
+// Real-Debrid lists come in pages; a list keeps {items, total, page}. Premiumize's cloud is shown one folder at
+// a time (state.pmPath is the way there from the cloud's root) and its transfers are one list.
 async function loadList(fresh, more) {
   const tab = curTab();
-  const rd = tab.startsWith("rd-"), ad = tab.startsWith("ad-");
+  const rd = tab.startsWith("rd-");
   const old = state.lists[tab];
   if (!more) { $("#list-status").textContent = "Loading..."; $("#items").replaceChildren(); $("#more").classList.add("hidden"); }
   try {
-    if (ad) {
-      const r = await api("ad/" + tab.slice(3));
-      let items = Array.isArray(r.data) ? r.data : Object.values(r.data || {});
-      if (tab === "ad-magnets") items.sort((a, b) => (b.uploadDate || 0) - (a.uploadDate || 0));
-      else items.sort((a, b) => (b.date || 0) - (a.date || 0));
-      state.lists[tab] = { items, total: items.length, page: 1 };
+    if (tab === "pm-cloud") {
+      const r = await api("pm/folder?id=" + encodeURIComponent(state.pmPath.length ? state.pmPath[state.pmPath.length - 1].id : ""));
+      if (state.pmPath.length) state.pmPath[state.pmPath.length - 1].name = r.name || state.pmPath[state.pmPath.length - 1].name;
+      state.lists[tab] = { items: r.files || [], folders: r.folders || [], total: (r.files || []).length, page: 1 };
+    } else if (tab === "pm-transfers") {
+      const r = await api("pm/transfers");
+      state.lists[tab] = { items: r.transfers || [], total: (r.transfers || []).length, page: 1 };
     } else if (rd) {
       const page = more && old ? old.page + 1 : 1;
       const r = await api("rd/" + (tab === "rd-torrents" ? "torrents" : "downloads") + "?limit=100&page=" + page);
@@ -249,7 +311,7 @@ async function loadList(fresh, more) {
 
 $("#refresh").addEventListener("click", () => {
   if (curTab().startsWith("rd-")) state.rdInfo = {};
-  if (curTab().startsWith("ad-")) state.adFiles = {};
+  if (curTab().startsWith("pm-")) state.pmFiles = {};
   loadList(true);
 });
 $("#more").addEventListener("click", () => loadList(false, true));
@@ -262,15 +324,17 @@ function renderList() {
   const q = $("#filter").value.trim().toLowerCase();
   const shown = q ? items.filter((it) => name(it).toLowerCase().includes(q)) : items;
   const more = L.total > items.length;
+  const emptyText = tab.startsWith("rd-") ? "Nothing here yet. Add torrents on real-debrid.com, then press Refresh." :
+    tab === "pm-transfers" ? "Nothing here yet. Add downloads on premiumize.me, then press Refresh." :
+    tab === "pm-cloud" ? "This folder is empty." :
+      "Nothing here yet. Add downloads on torbox.app, then press Refresh.";
   $("#list-status").textContent = items.length ?
     (shown.length === items.length ? items.length + (more ? " of " + L.total : "") + " item(s)" : shown.length + " of " + items.length) :
-    tab.startsWith("rd-") ? "Nothing here yet. Add torrents on real-debrid.com, then press Refresh." :
-    tab === "ad-history" ? "Nothing here yet (AllDebrid keeps history only when it is enabled in your account settings)." :
-    tab.startsWith("ad-") ? "Nothing here yet. Add magnets or links on alldebrid.com, then press Refresh." :
-      "Nothing here yet. Add downloads on torbox.app, then press Refresh.";
+    emptyText;
   const render = tab === "rd-torrents" ? renderRdTorrent : tab === "rd-history" ? renderRdHistory :
-    tab === "ad-magnets" ? renderAdMagnet : tab.startsWith("ad-") ? renderAdLink : renderItem;
-  $("#items").replaceChildren(...shown.slice(0, 500).map(render));
+    tab === "pm-cloud" ? renderPmFolder : tab === "pm-transfers" ? renderPmTransfer : renderItem;
+  // Premiumize's cloud is one card for the folder shown; every other list has one card per item.
+  $("#items").replaceChildren(...(tab === "pm-cloud" ? [render()] : shown.slice(0, 500).map(render)));
   $("#more").classList.toggle("hidden", !more);
   $("#more").textContent = "Load more (" + (L.total - items.length) + " left)";
 }
@@ -424,66 +488,89 @@ function renderRdHistory(d) {
   ]);
 }
 
-// ---------- AllDebrid ----------
-// A magnet's files come as a tree: folders {n, e: [...]}, files {n, s, l}. Flattened to {path, size, link}.
-function adFlatten(nodes, dir, out) {
-  for (const n of nodes || []) {
-    const path = dir ? dir + "/" + n.n : String(n.n || "");
-    if (Array.isArray(n.e)) adFlatten(n.e, path, out);
-    else out.push({ path, size: n.s, link: n.l });
-  }
-  return out;
-}
-async function adFiles(id) {
-  if (!state.adFiles[id]) state.adFiles[id] = adFlatten((await api("ad/files?id=" + encodeURIComponent(id))).files, "", []);
-  return state.adFiles[id];
-}
-// Jobs for magnet files: the links are unlocked when each download starts. With withDir the magnet's folder
-// structure is kept, adding the magnet's own name on top when the paths don't start with it.
-function adJobs(m, all, files, withDir) {
-  const top = m.filename || "download";
-  const inTop = all.every((f) => f.path.startsWith(top + "/"));
-  const dirFor = (f) => {
-    const d = dirOf(f.path);
-    return inTop || all.length === 1 ? d : top + (d ? "/" + d : "");
-  };
-  return files.filter((f) => f.link).map((f) => ({ kind: "ad", url: f.link, name: baseOf(f.path), subdir: withDir ? dirFor(f) : "" }));
+// ---------- Premiumize ----------
+// The cloud is browsed one folder at a time: state.pmPath is the way there from the cloud's root. A file is
+// downloaded by its id (the console asks Premiumize for its link when the download starts), so no link is here.
+function openPmFolder(id, name) {
+  const at = state.pmPath.findIndex((c) => c.id === id);
+  state.pmPath = at >= 0 ? state.pmPath.slice(0, at + 1) : id ? state.pmPath.concat([{ id, name: name || id }]) : [];
+  delete state.lists["pm-cloud"];
+  if (curTab() === "pm-cloud") loadList(false);
 }
 
-function renderAdMagnet(m) {
-  const key = "ad:" + m.id, open = state.open.has(key), files = state.adFiles[m.id];
-  const ready = m.statusCode === 4, bad = m.statusCode >= 5;
-  const pct = m.size > 0 && m.downloaded >= 0 ? " " + Math.floor((m.downloaded / m.size) * 100) + "%" : "";
-  const stText = ready ? "ready" : (m.status || "processing") + (m.statusCode === 1 ? pct : "");
+function pmFileJob(f, subdir) { return { kind: "pmfile", url: f.id, name: f.name, subdir: subdir || "" }; }
+
+function pmFileRow(f, subdir) {
+  return el("li", {},
+    el("span", { class: "fname" }, f.name), el("span", { class: "fsize" }, size(f.size)),
+    isPkg(f.name) ? installButton({ kind: "pmfile", url: f.id }, f.name) : null,
+    el("button", { class: "small", type: "button", onclick: () => queue([pmFileJob(f, subdir)]) }, "Download"));
+}
+
+function renderPmFolder() {
+  const L = state.lists["pm-cloud"] || { items: [], folders: [] };
+  const files = L.items, folders = L.folders || [];
+  const chain = state.pmPath.map((c) => c.name).filter(Boolean);
+  const up = () => openPmFolder(state.pmPath.length > 1 ? state.pmPath[state.pmPath.length - 2].id : "", "");
+  return itemCard(chain.length ? chain[chain.length - 1] : "Cloud", [
+    el("span", {}, folders.length + " folder" + (folders.length === 1 ? "" : "s")),
+    el("span", {}, files.length + " file" + (files.length === 1 ? "" : "s")),
+  ], [
+    state.pmPath.length ? el("button", { class: "small", type: "button", onclick: up }, "Up") : null,
+    el("button", { class: "small primary", type: "button", disabled: !files.length,
+      onclick: () => queue(files.map((f) => pmFileJob(f, chain.join("/")))) }, "Download all files"),
+  ], el("div", {},
+    el("div", { class: "chips" },
+      el("button", { type: "button", onclick: () => openPmFolder("", "") }, "Cloud"),
+      state.pmPath.map((c) => el("button", { type: "button", onclick: () => openPmFolder(c.id, c.name) }, c.name))),
+    el("ul", { class: "files" }, folders.map((d) => el("li", {},
+      el("span", { class: "fname" }, "\u{1F4C1} " + d.name),
+      el("button", { class: "small", type: "button", onclick: () => openPmFolder(d.id, d.name) }, "Open")))),
+    el("ul", { class: "files" }, files.map((f) => pmFileRow(f, "")))));
+}
+
+// A transfer that put a folder into the cloud: its files are listed on request.
+async function pmTransferFiles(t) {
+  if (!state.pmFiles[t.id]) state.pmFiles[t.id] = (await api("pm/folder?id=" + encodeURIComponent(t.folder_id))).files || [];
+  return state.pmFiles[t.id];
+}
+
+function renderPmTransfer(t) {
+  const ready = t.status === "finished" || t.status === "seeding", bad = t.status === "error";
+  const pct = typeof t.progress === "number" && !ready ? " " + Math.floor(t.progress * 100) + "%" : "";
+  const stText = ready ? "in the cloud" : (t.status || "queued") + pct;
+  const key = "pm:" + t.id, open = state.open.has(key), files = state.pmFiles[t.id];
   const toggle = async () => {
     if (open) { state.open.delete(key); return renderList(); }
-    try { await adFiles(m.id); state.open.add(key); renderList(); } catch (e) { toast(e.message); }
+    try { await pmTransferFiles(t); state.open.add(key); renderList(); } catch (e) { toast(e.message); }
   };
   const all = async () => {
-    try { const f = await adFiles(m.id); queue(adJobs(m, f, f, true)); } catch (e) { toast(e.message); }
+    try { queue((await pmTransferFiles(t)).map((f) => pmFileJob(f, t.name))); } catch (e) { toast(e.message); }
   };
-  const extra = open && files ? el("ul", { class: "files" }, files.map((f) => el("li", {},
-    el("span", { class: "fname" }, f.path), el("span", { class: "fsize" }, size(f.size)),
-    isPkg(f.path) ? installButton({ kind: "ad", url: f.link }, baseOf(f.path), ready && !!f.link) : null,
-    el("button", { class: "small", type: "button", disabled: !ready || !f.link, onclick: () => queue(adJobs(m, files, [f], false)) }, "Download")))) : null;
-  return itemCard(m.filename, [
-    el("span", { class: "state " + (ready ? "ready" : bad ? "bad" : "busy") }, stText), el("span", {}, size(m.size)),
-    m.uploadDate ? el("span", {}, new Date(m.uploadDate * 1000).toISOString().slice(0, 10)) : null,
+  const extra = open && files ? el("ul", { class: "files" }, files.map((f) => pmFileRow(f, t.name))) : null;
+  return itemCard(t.name, [
+    el("span", { class: "state " + (ready ? "ready" : bad ? "bad" : "busy") }, stText),
+    t.created_at ? el("span", {}, new Date(t.created_at * 1000).toISOString().slice(0, 10)) : null,
+    t.message && !ready ? el("span", {}, t.message) : null,
   ], [
-    el("button", { class: "small", type: "button", disabled: !ready, onclick: toggle }, open ? "Hide files" : "Show files"),
-    el("button", { class: "small primary", type: "button", disabled: !ready, onclick: all }, "Download all files"),
+    t.file_id ? el("button", { class: "small primary", type: "button", disabled: !ready,
+      onclick: () => queue([{ kind: "pmfile", url: t.file_id, name: t.name, subdir: "" }]) }, "Download") : null,
+    t.file_id && isPkg(t.name) ? installButton({ kind: "pmfile", url: t.file_id }, t.name, ready) : null,
+    t.folder_id ? el("button", { class: "small", type: "button", disabled: !ready, onclick: toggle }, open ? "Hide files" : "Show files") : null,
+    t.folder_id ? el("button", { class: "small primary", type: "button", disabled: !ready, onclick: all }, "Download all files") : null,
   ], extra);
 }
 
-function renderAdLink(d) {
-  return itemCard(d.filename || d.link, [
-    el("span", {}, size(d.size)), d.host ? el("span", {}, d.host) : null,
-    d.date ? el("span", {}, new Date(d.date * 1000).toISOString().slice(0, 10)) : null,
-  ], [
-    el("button", { class: "small primary", type: "button", disabled: !d.link,
-      onclick: () => queue([{ kind: "ad", url: d.link, name: d.filename || "" }]) }, "Download"),
-    isPkg(d.filename) && d.link ? installButton({ kind: "ad", url: d.link }, d.filename) : null,
-  ]);
+// A hoster link through Premiumize: Premiumize says what the link would download, and each file is queued on its
+// own (the console asks for its direct link when that download starts).
+async function queueViaPremiumize(u) {
+  let r;
+  try { r = await api("pm/unlock?url=" + encodeURIComponent(u)); } catch (e) { toast("Not queued: " + e.message); return; }
+  const content = r.content || [];
+  if (!content.length) { toast("Premiumize found nothing to download in this link"); return; }
+  await queue(content.map((c, i) => ({ kind: "pm", url: u, file_id: i, name: baseOf(c.path),
+    subdir: content.length > 1 ? dirOf(c.path) : "" })));
+  $("#url").value = "";
 }
 
 function updateBadge() {
@@ -622,6 +709,7 @@ $("#url-form").addEventListener("submit", (ev) => {
   const u = $("#url").value.trim();
   if (!u) return;
   const via = $("#url-via-wrap").classList.contains("hidden") ? "url" : $("#url-via").value;
+  if (via === "pm") return queueViaPremiumize(u);
   queue([via === "url" ? { kind: "url", url: u } : { kind: via, url: u, name: "" }]).then(() => { $("#url").value = ""; });
 });
 

@@ -1,4 +1,4 @@
-// Streaming to the PS5's package installer: a TorBox/Real-Debrid/AllDebrid file is offered at
+// Streaming to the PS5's package installer: a TorBox/Real-Debrid/Premiumize file is offered at
 // http://127.0.0.1:<port>/stream/<token>/<name> with HTTP byte ranges, and the system installer
 // (sceAppInstUtilInstallByPackage with that URL) pulls the package from there while it installs, so the package is
 // never stored on the console. Each request is passed on to the provider's direct link; when the link expires or
@@ -27,8 +27,8 @@
 
 typedef struct {
     char token[33];
-    char kind[12]; // rd, ad, url, or TorBox's torrents/webdl/usenet (link "item:file")
-    char *link;    // hoster link (rd/ad), "item:file" (TorBox) or the direct URL (url)
+    char kind[12]; // rd, pm, pmfile, url, or TorBox's torrents/webdl/usenet (link "item:file")
+    char *link;    // hoster link (rd/pm), a cloud file's id (pmfile), "item:file" (TorBox) or the direct URL (url)
     char *direct; // current direct link, memory only
     char name[256];
     int64_t size, served, created_ms, last_ms;
@@ -135,8 +135,7 @@ void stream_init(void) {
 }
 
 static int server_port(void) {
-    const char *env = getenv("TORBOX_PORT");
-    return env && atoi(env) > 0 ? atoi(env) : APP_PORT;
+    return httpd_port();
 }
 
 static void make_token(char out[33]) {
@@ -158,7 +157,8 @@ static int is_tb_kind(const char *kind) {
     return !strcmp(kind, "torrents") || !strcmp(kind, "webdl") || !strcmp(kind, "usenet");
 }
 
-// kind "rd"/"ad": unrestrict the hoster link; TorBox kinds: request a link for "item:file"; "url": as it is.
+// kind "rd"/"pm": turn the hoster link into a direct one; "pmfile": a Premiumize cloud file's link; TorBox kinds:
+// request a link for "item:file"; "url": as it is.
 static int resolve(const char *kind, const char *link, char *direct, size_t dlen, char *name, size_t nlen, char *err,
                    size_t errlen) {
     int permanent = 0, chunks = 0;
@@ -171,7 +171,8 @@ static int resolve(const char *kind, const char *link, char *direct, size_t dlen
         return tb_request_link(kind, item, file, direct, dlen, err, errlen);
     }
     if (!strcmp(kind, "rd")) return rd_unrestrict(link, direct, dlen, name, nlen, &chunks, &permanent, err, errlen);
-    if (!strcmp(kind, "ad")) return ad_unlock(link, direct, dlen, name, nlen, &permanent, err, errlen);
+    if (!strcmp(kind, "pm")) return pm_unlock(link, -1, direct, dlen, name, nlen, &permanent, err, errlen);
+    if (!strcmp(kind, "pmfile")) return pm_file_link(link, direct, dlen, name, nlen, &permanent, err, errlen);
     snprintf(direct, dlen, "%s", link);
     return 0;
 }
@@ -227,11 +228,11 @@ static int64_t remote_size(const char *url, char *err, size_t errlen) {
 
 int stream_create(const char *kind, const char *link, const char *name_hint, sbuf *out, char *token_out, char *err,
                   size_t errlen) {
-    if (strcmp(kind, "rd") && strcmp(kind, "ad") && strcmp(kind, "url") && !is_tb_kind(kind)) {
-        snprintf(err, errlen, "kind must be rd, ad, url, torrents, webdl or usenet");
+    if (strcmp(kind, "rd") && strcmp(kind, "pm") && strcmp(kind, "pmfile") && strcmp(kind, "url") && !is_tb_kind(kind)) {
+        snprintf(err, errlen, "kind must be rd, pm, pmfile, url, torrents, webdl or usenet");
         return -1;
     }
-    if (!is_tb_kind(kind) && strncmp(link, "http://", 7) && strncmp(link, "https://", 8)) {
+    if (!is_tb_kind(kind) && strcmp(kind, "pmfile") && strncmp(link, "http://", 7) && strncmp(link, "https://", 8)) {
         snprintf(err, errlen, "the link must start with http:// or https://");
         return -1;
     }

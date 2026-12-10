@@ -1,313 +1,310 @@
-# Debrid Managerfor PS5
+# Debrid Manager for PS5
 
-Browse your [TorBox](https://torbox.app), [Real-Debrid](https://real-debrid.com) and
-[AllDebrid](https://alldebrid.com) accounts and download their
-files **onto a jailbroken PS5**, from a web page you open on your phone or PC: `http://<console-ip>:8089` (or on
-the TV: the home-screen tile opens it in the PS5's browser).
+**Download from TorBox, Real-Debrid and Premiumize straight to a jailbroken PS5, and keep playing while it
+downloads.**
 
-- Three services, switched at the top of the page, each with its own login (TorBox API key, Real-Debrid API token,
-  AllDebrid API key), checked with the service and then stored on the console. Logging out of one keeps the others.
-- TorBox: torrents, web downloads and usenet lists with names, sizes, status and the files inside each item.
-- Real-Debrid: torrents (status, size, progress, files) and the download history. Hoster links are turned into
-  direct links ("unrestricted") when a download starts.
-- AllDebrid: magnets (status, size, the files inside), saved links and recent links. Links are unlocked into
-  direct links when a download starts.
-- Download one file, all files of an item (folder structure kept), or the item as one ZIP, to a folder you choose:
-  type it or pick it with the folder browser (`/data/...` and USB drives `/mnt/usbN`, `/mnt/extN`).
-- Progress bar, bytes, speed, time left, connections in use. Pause, resume, cancel, retry, a queue.
-- Up to 32 HTTP Range connections per file (*Auto*, which goes up to 16, or a fixed 1 to 32), 50 to 100 MB/s
-  from TorBox and Real-Debrid on the console. When a connection finishes its part it splits the largest remaining part, so all connections stay busy
-  until the end. *Auto* halves the connection count when the server pushes back (429, 5xx, timeouts) and grows it
-  again when things settle.
-- Partial files resume: after a pause, an error, a network drop, a server restart or a console reboot, the download
-  continues from the `.part` file and its segment table (`.part.state`); nothing finished is fetched again. A
-  partial file is never deleted except by *Cancel*: when it can't be continued, the download stops and says why.
-- A TorBox download server that fails or stalls is replaced: the download asks TorBox for a fresh link and
-  continues the partial file.
-- USB drives (`/mnt/usbN`, usually exFAT) are written strictly in order, which exFAT needs to stay fast.
-- *Stream Install* next to `.pkg` files: the PS5 installs the package while it downloads, without saving it.
-- *Logs* (at the bottom of the page) shows the event log: speeds, connections, disk writes and errors.
-- A link box: any direct `http(s)://` URL, or a hoster link unrestricted by Real-Debrid or unlocked by AllDebrid.
-- Update check: the page tells you when a newer release is out on GitHub (*Check for updates* at the bottom).
+Open one page on your phone, your PC or the PS5's own browser: `http://<console-ip>:8089`. Sign in by scanning a
+QR code, pick a file, and go play something else: a 200 GB download carries on in the background.
+
+![Signing in from the TV with a QR code](docs/tv-sign-in.png)
+
+## Highlights
+
+- **Downloads continue while you play.** The downloader is a payload that runs on its own, outside any app.
+  Starting a game does not close it. Close the page, start a game, come back later.
+- **Sign in from the TV with a QR code.** No API key is ever typed on the console. Press *Sign in with …*, scan
+  the code on the TV with your phone (or enter the short code on the service's site), approve, done. The service
+  hands the console its own key. It works the same from a phone or PC.
+- **Survives rest mode.** Put the console in rest mode during a download. On waking up the page comes back by
+  itself, and the download asks its service for a new link and continues where it stopped. Nothing that was
+  downloaded is lost.
+- **Three services, one app**: [TorBox](https://torbox.app), [Real-Debrid](https://real-debrid.com) and
+  [Premiumize](https://premiumize.me), each signed in to on its own. Logging out of one keeps the others.
+- **Fast**: up to 32 HTTP Range connections per file, 50 to 100 MB/s on the console. *Auto* picks the count and
+  backs off when the server pushes back.
+- **Resumable**: after a pause, an error, a dropped connection, a server restart or a console reboot, a download
+  continues from its partial file. Nothing finished is fetched again.
+- **Stream Install**: install a `.pkg` on the PS5 while it downloads, without saving the package.
+- More: a download queue with pause, resume, cancel and retry; a folder browser for `/data` and USB drives;
+  one file, a whole torrent or a ZIP; a link box; an event log; an update check.
 
 ## Screenshots
 
-The tile on the PS5 home screen, the page in the PS5's browser (opened by the tile), and the same page on a phone
-(item names blurred):
+| | |
+|---|---|
+| ![Downloads](docs/tv-downloads.png) | ![Premiumize cloud](docs/tv-premiumize-cloud.png) |
+| The download queue on the TV | The Premiumize cloud on the TV |
+| ![Torrents](docs/tv-torrents.png) | ![Signing in on a phone](docs/phone-sign-in.png) |
+| TorBox torrents | Signing in on a phone |
 
-<p>
-  <img src="docs/home-screen.jpg" alt="TorBox Downloader tile on the PS5 home screen" width="100%">
-</p>
-<p>
-  <img src="docs/ps5-browser.jpg" alt="The web UI in the PS5 browser" width="64%">
-  <img src="docs/phone.jpg" alt="The web UI on a phone" width="30%">
-</p>
+The screenshots were taken on the PC build of the page; on the console it is the same page at
+`http://<console-ip>:8089`.
 
-## How it runs (and why)
+## How it runs
 
-There are two pieces:
+One file does everything. Send `debrid-manager.elf` to your ELF loader (elfldr, port 9021, or Payload Manager) and
+it:
 
-| Piece | What it is | Why |
-|---|---|---|
-| `torbox-ps5.elf` | The web server and downloader, a payload for the ELF loader (elfldr, port 9021). | Runs in the background, independent of any app: downloads continue while you play. |
-| `PPSA97630` title | A home-screen tile, "TorBox Downloader". Opening it starts the server if it isn't running (sends `torbox-ps5.elf` to elfldr on `127.0.0.1:9021`), opens the PS5's web browser on `http://127.0.0.1:8089` (the same page, on the TV, controlled with the controller), and closes itself. | One tap to start and use, like your other homebrew. |
+- runs the web server and downloader in the background, and
+- puts a **Debrid Manager** app on the home screen. Opening it on the TV shows the interface (its deeplink is this
+  server's own page). Nothing else to copy.
 
-The server is deliberately **not** inside the title. A PS5 game or app is closed when another game starts and
-stops in rest mode. A server living in the title would cut downloads off as soon as you started a game. The
-payload runs on its own, so you can start a download and play something else.
+The server is deliberately **not** inside an app. The PS5 closes an app when a game starts, so a downloader living in
+one would be cut off as soon as you started a game. A payload is not closed, which is what lets a download continue
+while you play.
 
-The tile needs the ELF loader listening on port 9021, which is how this console's jailbreak loads payloads.
-Without it, the tile tells you so, and you can send `torbox-ps5.elf` with any payload sender instead.
+The app only opens the page: after a reboot, send the payload again (or let your payload autoloader do it) before
+opening it.
 
-The server stops when you press **Stop server** in the web page, or when the console reboots or enters rest
-mode. Rest mode also suspends payloads. Unfinished downloads are kept in the queue and continue the next time
-the server starts.
+**The port:** the page is on port 8089. If another program holds it, the server takes the next free one (8090,
+8091, up to 8098). The notification at start-up shows the address to open.
+
+### Playing, rest mode and stopping
+
+- **Starting a game** does not affect the server or its downloads.
+- **Rest mode**: the server keeps running, but the console closes its network socket for the page and takes the
+  network away until it wakes. On waking up the server notices (the console's address comes back, or the process
+  is resumed), opens its socket again, and the page answers a few seconds later at `http://<console-ip>:8089`.
+  A download that was running had its connections ended by rest mode, so it asks its service for a **new**
+  download link with a fresh signed-in request (the old link died with the old session) and continues the partial
+  file. While the console has no network, the download waits.
+- **Stopping**: press **Stop server** on the page, or reboot the console. Unfinished downloads are kept in the
+  queue and continue the next time the server starts.
+- **One copy at a time**: sending the payload again while the server runs replaces it. The running copy saves the
+  state of its downloads and stops, and the new one continues them. In a process list such as Payload Manager's,
+  the server shows as `DebridManager.elf`.
 
 ## Install
 
-You need FTP access to the console (e.g. zftpd on port 2120 or 2121) and ShadowMountPlus to register titles.
+Send `debrid-manager.elf` to the console with your payload sender, or:
 
-1. Copy the `PPSA97630` folder (from the release zip, or `build/PPSA97630` after building) to
-   **`/data/homebrew/PPSA97630/`**. With curl:
-   ```sh
-   IP=192.168.1.50   # your console's IP
-   H=ftp://$IP:2120 D=build/PPSA97630
-   for f in eboot.bin torbox-ps5.elf sce_sys/param.json sce_sys/icon0.png sce_module/libc.prx; do
-       curl --disable-epsv --ftp-create-dirs -T "$D/$f" "$H/data/homebrew/PPSA97630/$f"
-   done
-   curl --disable-epsv -Q "SITE CHMOD 755 /data/homebrew/PPSA97630/eboot.bin" \
-        -Q "SITE CHMOD 755 /data/homebrew/PPSA97630/sce_module/libc.prx" "$H/data/homebrew/PPSA97630/"
-   ```
-   It must end up as:
-   ```
-   /data/homebrew/PPSA97630/eboot.bin            (chmod 755)
-   /data/homebrew/PPSA97630/torbox-ps5.elf
-   /data/homebrew/PPSA97630/sce_sys/param.json
-   /data/homebrew/PPSA97630/sce_sys/icon0.png
-   /data/homebrew/PPSA97630/sce_module/libc.prx  (chmod 755)
-   ```
-   The last command sets the two modes (or use your FTP client's chmod, or the shell server's `chmod 755 <file>`).
-2. Register the title with ShadowMountPlus. "TorBox Downloader" appears on the home screen.
-3. Open the tile. The server starts (a notification shows `TorBox: open http://<console-ip>:8089 in a browser`)
-   and the PS5's browser opens on the page. You can also use the page from a phone or PC at that address.
+```sh
+cat debrid-manager.elf > /dev/tcp/<console-ip>/9021   # Linux or macOS with bash
+```
 
-**Without the title:** send the payload yourself: `cat torbox-ps5.elf > /dev/tcp/<console-ip>/9021` (Linux/WSL),
-or with any payload sender to port 9021.
+A notification shows the address, and **Debrid Manager** appears on the home screen, under **Media** (the first time
+takes a few seconds). Phones and PCs on the same
+network can open the same address.
 
-**Update:** the page shows a notice when a newer release is out (the console asks the GitHub API for the
-latest release of this repository, at most every 6 hours; nothing about you or your accounts is sent). Press
-*Stop server* on the page, replace the files, start again. Downloads resume. Since 1.1.1 the page is on port
-**8089** (it was 8080): a new server that finds an older one still running on 8080 stops it first, so two servers
-never work on the same downloads.
+**Updating:** send the new `debrid-manager.elf`. It replaces the running server and the downloads continue. The page
+tells you when a newer release is out (*Check for updates* at the bottom; the console asks GitHub for the latest
+release of this repository at most every 6 hours, and nothing about you or your accounts is sent).
+
+**Coming from "TorBox for PS5" (versions up to 1.2.0):** the app is called Debrid Manager from 1.3.0. Stop the old
+server first (*Stop server* on its page) and delete its home-screen tile if you installed one. On its first start the
+new version moves `/data/torbox-ps5` to `/data/debrid-manager`, so the queue and settings carry over. New downloads
+are saved to `/data/debrid-downloads` by default; files already in `/data/torbox-downloads` stay where they are.
+Signing in with a device code replaces the old "paste your API key" login; AllDebrid was replaced by Premiumize.
 
 ## Use
 
-1. On a phone or PC on the same network open `http://<console-ip>:8089`.
-2. Pick the service at the top (*TorBox*, *Real-Debrid* or *AllDebrid*; a dot marks the ones you are logged in
-   to; `http://<console-ip>:8089/#realdebrid` or `#alldebrid` opens one directly) and paste its key:
-   - TorBox: the API key from torbox.app, Settings, API Key.
-   - Real-Debrid: the private API token from <https://real-debrid.com/apitoken> (while logged in there).
-   - AllDebrid: an API key from <https://alldebrid.com/apikeys> (while logged in there).
+### Sign in from the TV
 
-   The key is checked with the service first (TorBox `user/me`, Real-Debrid `/user`, which also shows your account
-   type and premium expiry; AllDebrid `/v4/user`). It is stored **unencrypted** on the console
-   (`/data/torbox-ps5/torbox-key.txt`, `realdebrid-token.txt`, `alldebrid-key.txt`) and never sent back to the browser. *Log out* deletes that service's
-   key only.
-3. TorBox: *Torrents*, *Web* or *Usenet*. Real-Debrid: *Torrents* (100 per page, *Load more* for the rest) or
-   *History* (your earlier unrestricted downloads). AllDebrid: *Magnets*, *Saved links* or *History*. *Show files*
-   lists a torrent's or magnet's files. *Refresh* reloads.
-4. Set *Save to* (default `/data/torbox-downloads`) or press *Browse* to pick or create a folder. The folder is
-   remembered by your browser.
-5. *Download* (one file, saved directly in the folder), *Download all files* (into `<folder>/<item name>/...`), or
-   *As one ZIP*. The *Downloads* tab shows the queue. Items still downloading on TorBox's side can't be
-   downloaded yet.
-6. In *Downloads*: *Connections per file* (*Auto*, the default, or 1 to 32) and *Files at a time* apply to
-   downloads that start (or resume) from then on. Pause, then Resume, to change the connections of a running
-   download. *Remove from list* keeps a paused or failed download's partial file, so adding the file again
-   continues it; *Cancel* deletes it.
+1. Pick the service at the top of the page: *TorBox*, *Real-Debrid* or *Premiumize*. A dot marks the ones you are
+   signed in to. `http://<console-ip>:8089/#realdebrid` or `#premiumize` opens one directly.
+2. Press **Sign in with …**. The page shows a QR code and a short code.
+3. Scan the QR code with your phone, or open the address shown (torbox.app, real-debrid.com/device,
+   premiumize.me/device) on any device where you are logged in to that service, and enter the code.
+4. Approve the request on the service's site. The page notices within a few seconds: you are signed in.
 
-### Real-Debrid details
+No keyboard is needed on the console. A code is good for 10 to 15 minutes. *Cancel* stops waiting; if a code
+expires or is declined, the page says so and you can start again.
 
-- Real-Debrid gives one link per *selected* file of a torrent, in file order; the page pairs them, so *Download*
-  next to a file fetches that file, and *Download all files* fetches every selected file into
-  `<folder>/<torrent name>/<path inside the torrent>`. When the counts differ (Real-Debrid packed the files into an
-  archive), the page lists the links on their own; each is named by Real-Debrid when it starts.
-- A download asks Real-Debrid to unrestrict its hoster link when it starts. Direct links expire: after a pause, an
-  error, a server restart or a reboot the download unrestricts again and continues the partial file. Direct links
-  are kept in memory only, never on disk or in the log. Real-Debrid's per-link connection limit ("chunks") caps
-  the connection setting for that file.
-- The app keeps under Real-Debrid's limit of 250 requests a minute and waits out HTTP 429. Errors are shown as text,
-  e.g. "bad or expired API token", "permission denied (is the account premium?)", "unsupported hoster",
-  "hoster temporarily unavailable", "file unavailable on the hoster", "traffic exhausted". The ones a retry cannot
-  fix stop the download at once; the others are retried a few times.
-- With Real-Debrid logged in, the link box has "Unrestrict with Real-Debrid" (on when Real-Debrid is the selected
-  service): paste a hoster link and it is downloaded through Real-Debrid. Untick it for a plain direct link.
-- Not included: adding torrents or magnets, selecting files, and the OAuth device login. Do those on
-  real-debrid.com.
+The key the service hands out is stored **unencrypted** on the console, in
+`/data/debrid-manager/torbox-key.txt`, `realdebrid-token.txt` or `premiumize-token.txt`, and never sent back to the
+browser. The code the console itself polls the service with never leaves the console. *Log out* deletes that
+service's key only.
 
-### AllDebrid details
+### Browse and download
 
-- A magnet's files come as a tree; *Download all files* keeps its folders (`<folder>/<magnet name>/...`). Each file
-  link is unlocked when its download starts; links the host needs time to prepare ("delayed") are waited for (up to
-  2 minutes). Direct links are kept in memory only, never on disk or in the log.
-- *History* lists recent links only when history is turned on in your AllDebrid account settings.
-- The app stays under AllDebrid's limits (12 requests a second, 600 a minute) and waits out HTTP 429/503. Errors are
-  shown as text, e.g. "bad API key", "a premium account is needed", "unsupported host", "file unavailable on the
-  host"; the ones a retry cannot fix stop the download at once.
-- A login from a new place can be blocked until you confirm it in the e-mail AllDebrid sends ("login blocked from
-  a new location").
-- Not included: adding magnets or links and the PIN login. Do those on alldebrid.com.
+- **TorBox**: *Torrents*, *Web* or *Usenet*, with names, sizes, status and the files inside each item.
+- **Real-Debrid**: *Torrents* (status, size, progress, files) and *History* (your earlier unrestricted downloads).
+- **Premiumize**: *Cloud* (your files and folders, one folder at a time) and *Transfers* (with the files inside).
 
-### Speed
+*Show files* lists a torrent's, a transfer's or a folder's files. *Refresh* reloads.
 
-Measured on this console (fw 13.60) on the owner's network:
+1. Set *Save to* (default `/data/debrid-downloads`) or press *Browse* to pick or create a folder (`/data/...` and
+   USB drives `/mnt/usbN`, `/mnt/extN`). The folder is remembered by your browser.
+2. *Download* one file, *Download all files* (into `<folder>/<item name>/...`), or *As one ZIP*.
+3. *Downloads* shows the queue: progress, speed, time left and the connections in use, with *Pause*, *Resume*,
+   *Cancel* and *Retry*. *Connections per file* (*Auto*, or 1 to 32) and *Files at a time* apply to downloads that
+   start from then on.
+4. Close the page whenever you like. The downloads carry on.
 
-- The console gives sockets a 64 KiB TCP receive buffer, which held one connection at about 1.2 MB/s
-  (window / round-trip time). The app asks for up to 2 MiB; the console grants 512 KiB, which gave about 7.9 MB/s
-  on one connection to a public mirror.
-- One large file, 35 s per setting after a 10 s ramp-up (MB/s; 2026-11-27):
+The link box downloads any direct `http(s)://` URL, or a hoster link through Real-Debrid ("unrestrict with
+Real-Debrid") or Premiumize ("download through Premiumize").
 
-  | Connections | TorBox | Real-Debrid | AllDebrid |
-  |---|---|---|---|
-  | 8 | 51 | 85 | 53 |
-  | 16 | 71 (100 on another CDN server) | 84 | 72 |
-  | 24 | 58 | 83 | 55 |
-  | 32 | 68 | 78 (only ~24 connections allowed) | 74 |
+## Services in detail
 
-  **16 (or *Auto*, which ends up at 16) is the best setting for all three.** Real-Debrid is already at its best
-  with 8; more than 16 brings nothing. The server you get matters more than the setting: TorBox gave 100 MB/s on one
-  CDN server and 70 on another. Two files at a time gave the same total as one (about 70 MB/s), so *Files at a time*
-  doesn't make downloads faster; with 1, each file finishes sooner. Version 1.0.0, which gave each connection its
-  own thread and wrote to disk from it, stayed at 15 to 26 MB/s.
-- At 16 connections the one network thread is busy 60 to 90% of the time, so at 100 MB/s the console's CPU (TLS
-  decryption) is the next limit.
-- Writes go through their own thread in blocks of up to 2 MiB, so a slow write never holds up the network. The
-  console's internal storage took 130 to 180 MB/s of writes, and kept up at 100 MB/s with writes of about 12 ms.
-- If you get much less, check the console's own link first. Open
-  `http://<console-ip>:8089/api/speedtest?mb=200` on a PC on the same network: it streams 200 MB from the
-  console (a PC on Wi-Fi limits this test too). A wired console is the safest bet.
+### TorBox
 
-## Stream Install: install a .pkg while it downloads
+- Every download link is asked for when a download starts, and asked for again whenever the download has to retry,
+  so a retry never depends on an old link.
+- A TorBox download server that fails or stalls is replaced: the download asks TorBox for a fresh link and
+  continues the partial file.
 
-Next to every `.pkg` file in the lists (TorBox, Real-Debrid, AllDebrid) there is a **Stream Install** button. The
-PS5's own package installer then reads the package straight from the provider, through this server, while it
-installs: no `.pkg` file is saved on the console, so only the installed game takes space. The install shows in
-*Downloads* with its progress, speed and result; it also shows in the PS5's own download list (cancel it there).
+### Real-Debrid
 
-- **Needs shsrv** (the shell server, port 2323) running on the console: the install is started with its
-  `pkg_install` command. The system installer only works from a process spawned into a system image, as shsrv does;
-  the same call from a payload is refused (PlayGo error 0x80B2116F). Without shsrv the button says so.
-- Packages must be fake packages the console accepts (PS5 ones need a current kstuff, and ShadowMount+ to play).
-  There must be room for about 1.2 times the package size (the internal storage keeps a reserve while writing).
-- The installer reads the package front to back in 18 MiB ranges, two at a time. The server reads ahead with up
-  to 16 connections into a window of up to 1 GiB (64 MiB blocks) and serves each block while it fills. Real-Debrid
-  closes every connection after one answer, so blocks are large to keep new connections few; connection errors halve
-  the number of connections for a while.
-- Measured on firmware 13.60 from Real-Debrid: a 15.7 GB game installed in about 2.5 minutes (100–130 MB/s, the
-  network's limit); a 42.5 GB game at 65–80 MB/s with the read-ahead full, so there the installer was the limit.
-- Expired or dropped links are refreshed without the installer noticing. Streams are kept in
-  `/data/torbox-ps5/streams.tsv` (hoster links, never direct links), so a server restart in the middle of an install
-  is survived: the installer continues with the same address.
-- The install counts as done once the PS5 has pulled the package (98% or more: it reads the package's metadata at
-  the end first and does not read it again) and then goes quiet. A cancel in the PS5's download list shows
-  as *stopped* within about 15 seconds (the installer hangs up and does not come back); if it stops pulling for 3
-  minutes for another reason, it shows as failed. *Stop* in the page stops sending the package (the PS5's install
-  then stops; delete the unfinished game there). The PS5's own list has the final word.
-- API: `POST /api/install` (kind `rd`/`ad`/`url` with `url=`, or a TorBox kind with `id=` and `file_id=`; `name=`),
-  `GET /api/streams`, `POST /api/stream/remove`. `POST /api/stream` alone makes a stream without installing.
+- The sign-in is Real-Debrid's device code flow for open-source apps. The token it gives runs out after a few
+  hours, so the console also keeps what renews it (in `realdebrid-refresh.txt`) and renews the token before it runs
+  out or when Real-Debrid refuses it. When a renewal is refused for good, the error says to log in again.
+- Real-Debrid gives one link per *selected* file of a torrent; the page pairs them, so *Download* next to a file
+  fetches that file and *Download all files* keeps the torrent's folder structure. When the counts differ (the
+  files were packed into an archive), the links are listed on their own.
+- A download asks Real-Debrid to unrestrict its hoster link when it starts, and again on every retry: direct links
+  expire, so none is kept on disk. Direct links are kept in memory only.
+- The app stays under Real-Debrid's limit of 250 requests a minute and waits out HTTP 429. Errors are shown as text,
+  for example "bad or expired API token", "permission denied (is the account premium?)", "unsupported hoster" or
+  "traffic exhausted".
+- Not included: adding torrents or magnets and selecting files. Do those on real-debrid.com.
+
+### Premiumize
+
+- The sign-in is Premiumize's device code flow. It uses this app's Premiumize OAuth client ID, a build setting (see
+  *Build*); the client secret is not used. Premiumize documents no way to renew the token, so when it is refused the
+  error says to sign in again.
+- *Cloud* shows one folder at a time, with the way there as buttons on top. *Download* fetches a file into the
+  folder you chose; *Download all files* fetches every file of the folder shown into `<folder>/<folder name>/...`.
+- *Transfers* lists your transfers with their state. A finished transfer that is one file can be downloaded (or
+  installed, for a `.pkg`); one that made a folder has *Show files* and *Download all files*.
+- A file's download link is asked for when its download starts, so links are never kept in the queue. A hoster
+  link in the link box is resolved by Premiumize into the files it would download, and each is queued on its own.
+- Errors are shown as text, for example "unsupported host", "host temporarily unavailable" or "Premiumize account
+  limit reached".
+- Not included: adding transfers. Do that on premiumize.me.
+
+## Speed
+
+Measured on the console (firmware 13.60) on the owner's network:
+
+| Connections | TorBox | Real-Debrid |
+|---|---|---|
+| 8 | 51 MB/s | 85 MB/s |
+| 16 | 71 MB/s (100 on another CDN server) | 84 MB/s |
+| 24 | 58 MB/s | 83 MB/s |
+| 32 | 68 MB/s | 78 MB/s (only about 24 connections allowed) |
+
+**16 connections (or *Auto*, which ends up at 16) is the best setting.** Real-Debrid is already at its best with 8.
+The server you get matters more than the setting. Premiumize was not measured.
+
+- The console gives sockets a 64 KiB receive buffer by default, which held one connection at about 1.2 MB/s. The
+  app asks for up to 2 MiB; the console grants 512 KiB.
+- Writes go through their own thread in blocks of up to 2 MiB, so a slow disk never holds up the network.
+- USB drives (usually exFAT) are written strictly in order, which exFAT needs to stay fast.
+- If you get much less, check the console's own link first: open `http://<console-ip>:8089/api/speedtest?mb=200`
+  on a wired PC.
+
+## Stream Install: install a `.pkg` while it downloads
+
+Next to every `.pkg` file there is a **Stream Install** button. The PS5's package installer reads the package
+straight from the service, through this server, while it installs: no `.pkg` file is saved, so only the installed
+game takes space.
+
+- It needs **shsrv** (the shell server, port 2323) running on the console. Without it, the button says so.
+- The installer reads the package in 18 MiB ranges, two at a time; the server reads ahead with up to 16 connections.
+- Measured on firmware 13.60 from Real-Debrid: a 15.7 GB game installed in about 2.5 minutes (100 to 130 MB/s).
+- A server restart in the middle of an install is survived: the installer continues with the same address.
+- *Stop* on the page stops sending the package. The PS5's own download list has the final word.
+- API: `POST /api/install` (kind `rd`, `pm`, `pmfile`, `url`, or a TorBox kind with `id=` and `file_id=`),
+  `GET /api/streams`, `POST /api/stream/remove`.
 
 ## Files on the console
 
 ```
-/data/torbox-ps5/torbox-key.txt        TorBox API key (unencrypted, mode 600)
-/data/torbox-ps5/realdebrid-token.txt  Real-Debrid API token (unencrypted, mode 600)
-/data/torbox-ps5/alldebrid-key.txt     AllDebrid API key (unencrypted, mode 600)
-/data/torbox-ps5/queue.tsv             unfinished downloads: ids, folders, and the hoster links of Real-Debrid
-                                       downloads; never direct download links or keys
-/data/torbox-ps5/settings.txt     connections, files at a time
-/data/torbox-ps5/streams.tsv      install streams (token, size, name, hoster link; never direct links)
-/data/torbox-ps5/log.txt          event log (never contains the key or download links)
-<folder>/<name>.part(.state)      a download in progress and its segment table
+/data/debrid-manager/torbox-key.txt          TorBox API key (unencrypted, mode 600)
+/data/debrid-manager/realdebrid-token.txt    Real-Debrid access token (unencrypted, mode 600)
+/data/debrid-manager/realdebrid-refresh.txt  what renews that token (unencrypted, mode 600)
+/data/debrid-manager/premiumize-token.txt    Premiumize access token (unencrypted, mode 600)
+/data/debrid-manager/server.lock             which copy of the server runs (its process number)
+/data/debrid-manager/queue.tsv               unfinished downloads: ids, folders and hoster links; never keys or direct links
+/data/debrid-manager/settings.txt            connections, files at a time
+/data/debrid-manager/streams.tsv             install streams; never direct links
+/data/debrid-manager/log.txt                 event log (never contains a key, a token, a device code or download links)
+<folder>/<name>.part(.state)             a download in progress and its segment table
 ```
-
-The server also logs to klog (port 3232). *Logs* on the page (or `GET /api/log`) shows the last 32 KB of
-`log.txt`.
 
 ## Security notes
 
-- The page has no password: anyone on your network can use it while the server runs (but cannot read the key).
+- The page has no password: anyone on your network can use it while the server runs (but cannot read a key).
   Stop the server when you don't need it, and don't expose port 8089 to the internet.
-- Changes need an `X-TorBox-PS5` request header, so a web page on another site cannot drive the server from your
+- Changes need an `X-Debrid-Manager` request header, so a web page on another site cannot drive the server from your
   browser.
+- The QR code of a sign-in only ever shows the service's own sign-in page, never an address that carries the
+  console's secret device code.
 - Folders are limited to `/data/...`, `/mnt/usbN/...` and `/mnt/extN/...`.
 
 ## Build
 
-Needs this checkout next to the PS5 toolchains in `../deps` (used in place, not copied):
+The PS5 toolchains are used in place, not copied into this repository. By default they are looked for in `../deps`:
 
-- `deps/ps5-sdk-full`: payload SDK with libcurl 8 + OpenSSL 3 (for the server payload),
-- `deps/ps5-vulkan` (native tool, app_crt, link recipe, libc.prx) and
-  `deps/ps5-vulkan-template/.deps/native/ps5-payload-sdk` (for the title),
-- LLD 22 through `LLVM_CONFIG` (defaults to `../source-recomp/build/ps5-toolchain/llvm-config` when present),
-- python3 with numpy (icon), clang/gcc, and for the host build libcurl (`HOST_CURL`, default linuxbrew's or
-  Homebrew's, else the system's). The host build and the tests also run on macOS.
+- `deps/ps5-sdk-full`: payload SDK with libcurl 8 and OpenSSL 3 (for the server payload). Another PS5 payload SDK
+  that has libcurl works too: set `PS5_PAYLOAD_SDK` to its folder.
+- python3, clang/gcc, and for the host build libcurl (`HOST_CURL`).
+- **Premiumize's sign-in needs this app's Premiumize OAuth client ID**: `PREMIUMIZE_CLIENT_ID` in the environment,
+  or else `PREMIUMIZE_CLIENT_ID` in `../PS5VR/.env`. Only the client ID is read and compiled in, never the client
+  secret, and it is not part of this repository. Without it the build warns and Premiumize cannot be signed in to;
+  TorBox and Real-Debrid are not affected.
 
 ```sh
-./build.sh host      # Linux build for testing            -> build/host/torbox-ps5
-./build.sh payload   # PS5 server payload                 -> build/torbox-ps5.elf
-./build.sh title     # PS5 title, includes the payload    -> build/PPSA97630/
-./build.sh package   # zip with title, payload and README -> build/torbox-ps5-<version>.zip
+./build.sh host      # build for the PC, for testing        -> build/host/debrid-manager
+./build.sh payload   # PS5 server payload                   -> build/debrid-manager.elf
+./build.sh package   # zip with payload and README          -> build/debrid-manager-<version>.zip
 ./build.sh all
-tests/test_host.sh   # end-to-end test of the host build against tests/mock_torbox.py
+tests/test_host.sh   # end-to-end test of the PC build against tests/mock_torbox.py
 ```
 
-The web UI (`web/`) and the CA certificates (`/etc/ssl/certs/ca-certificates.crt`, or `CA_BUNDLE`) are compiled
-into the binary by `tools/embed.py`.
+The host build and the tests also run on macOS (with Homebrew's bash). The web UI (`web/`) and the CA certificates
+are compiled into the binary by `tools/embed.py`.
 
-`tests/mock_torbox.py` imitates the TorBox API (`user/me`, `*/mylist`, `*/requestdl`) and the Real-Debrid API
-(`/user`, paged `/torrents` with `X-Total-Count`, `/torrents/info`, `/downloads`, `/unrestrict/link`, direct links
-that expire, injected 429s), the AllDebrid API (`/v4/user`, `/v4.1/magnet/status`, `/v4/magnet/files`, saved and
-recent links, `/v4/link/unlock` with a delayed link) and GitHub's latest-release call, and serves test files with
-Range support, broken connections, throttling, connection limits, `Retry-After`, ETags, stalls and HTTP 400s.
-`tests/test_host.sh` covers the three logins and logouts, lists and paging, AllDebrid file trees, delayed links
-and unsupported hosts, the update check (newer, same, older, no release), file-to-link pairing, the folder browser, single and multi-connection downloads, resume
-after pause and after a restart, an expired Real-Debrid link unrestricted again, connection splitting, HTTP 429
-limits, readable errors, TorBox link refresh after a stall or an HTTP 400, partial files kept when a server
-misbehaves, in-order USB writes with a slow disk, the log endpoint (no secrets in it), cancel, and checksums.
+## Tests and code map
 
-### Code map
+`tests/mock_torbox.py` imitates the TorBox, Real-Debrid and Premiumize APIs, the three device code sign-ins and
+GitHub's latest-release call, and serves test files with Range support, broken connections, throttling and errors.
+`tests/test_host.sh` runs the PC build against it: signing in to each service with a device code, Real-Debrid's
+token renewal, Premiumize's cloud, transfers and hoster links, rest mode (the page's socket reopened, a running
+download finishing, a download that waited to retry asking for a new link), a new copy replacing the running one,
+lists and paging, the folder browser, single and multi-connection downloads, resume after pause and after a
+restart, readable errors, partial files kept when a server misbehaves, in-order USB writes, the log (no secrets in
+it), cancel and checksums.
+
+The device code sign-ins and the rest mode handling were verified against that mock and on the PC build; the
+home-screen app's files are checked there too, but its registration with the console is not. The
+download speeds above were measured on a console.
 
 ```
-src/main.c       start-up
-src/httpd.c      small HTTP/1.1 server (thread per connection; poll() before every socket wait)
-src/api.c        JSON API: status, login, logout, list, rd/*, dirs, mkdir, download, jobs/*, settings, sha256,
-                 speedtest, quit
+src/main.c       start-up: one copy at a time, stopping an older server
+src/httpd.c      small HTTP/1.1 server (a thread per connection); reopens its socket after rest mode; stop signals
+src/api.c        JSON API: status, signin, logout, list, rd/*, pm/*, dirs, mkdir, download, jobs/*, settings,
+                 sha256, speedtest, quit
+src/signin.c     signing in with a device code: asking each service, polling, storing the key
 src/net.c        providers, key storage, HTTPS client (libcurl), socket tuning
-src/torbox.c     TorBox client
-src/realdebrid.c Real-Debrid client (rate limit, errors, file/link pairing, unrestrict)
-src/alldebrid.c  AllDebrid client (rate limit, errors, magnets and file trees, links, unlock with delayed links)
-src/update.c     update check against the repository's latest GitHub release
-src/stream.c     Stream Install: a provider file served to the PS5 package installer (read-ahead window,
-                 link refresh), started through shsrv's pkg_install, finished by a monitor
-src/dl.c         queue, downloads (curl_multi on one thread, connection control, TorBox link refresh, USB
-                 in-order mode), resume, persistence
-src/writer.c     disk writer thread: merges 128 KiB blocks into writes of up to 2 MiB
-src/platform.c   PS5 payload / host differences (paths, notifications, klog)
-web/             the page (plain HTML/CSS/JS, no external resources)
-title/           launcher title: launcher.c, build_title.sh, param.json, icon
+src/torbox.c     TorBox client and its part of the sign-in
+src/realdebrid.c Real-Debrid client, its sign-in and the token renewal
+src/premiumize.c Premiumize client and its part of the sign-in
+src/dl.c         queue and downloads: curl_multi on one thread, connection control, link refresh, resume
+src/stream.c     Stream Install
+src/writer.c     disk writer thread
+src/platform.c   PS5 payload / PC differences (paths, notifications, the console's address)
+src/update.c     update check
+web/             the page: plain HTML, CSS and JavaScript, no external resources; qrcodegen.js draws the QR code
+src/tile.c       installs the home-screen app that opens the page
 ```
 
 APIs used:
-- TorBox: `GET /v1/api/user/me`, `GET /v1/api/{torrents,webdl,usenet}/mylist`,
-  `GET /v1/api/{torrents,webdl,usenet}/requestdl?token=...&{torrent_id|web_id|usenet_id}=...&file_id=...|zip_link=true`.
-- Real-Debrid (`https://api.real-debrid.com/rest/1.0`, `Authorization: Bearer <token>`): `GET /user`,
-  `GET /torrents?page=&limit=`, `GET /torrents/info/{id}`, `GET /downloads?page=&limit=`, `POST /unrestrict/link`.
-- AllDebrid (`https://api.alldebrid.com`, `Authorization: Bearer <key>`): `GET /v4/user`, `POST /v4.1/magnet/status`,
-  `POST /v4/magnet/files` (`id[]`), `GET /v4/user/links`, `GET /v4/user/history`, `POST /v4/link/unlock`,
-  `POST /v4/link/delayed`.
-- GitHub: `GET https://api.github.com/repos/roieeedouek/torbox-ps5/releases/latest` (update check).
+- TorBox: `GET /v1/api/user/auth/device/start`, `POST /v1/api/user/auth/device/token` (sign-in);
+  `GET /user/me`, `GET /{torrents,webdl,usenet}/mylist`, `GET /{torrents,webdl,usenet}/requestdl`.
+- Real-Debrid: `/oauth/v2/device/code`, `/oauth/v2/device/credentials`, `/oauth/v2/token` (sign-in and renewal);
+  `/rest/1.0/user`, `/torrents`, `/torrents/info/{id}`, `/downloads`, `/unrestrict/link`.
+- Premiumize: `POST /token` (sign-in); `/api/account/info`, `/api/folder/list`, `/api/item/details`,
+  `/api/transfer/list`, `/api/transfer/directdl`.
+- GitHub: the latest release of this repository (update check).
 
-## Credits
+## Credits and license
 
-The download engine of version 1.1 (curl_multi, the disk writer thread, connection control, TorBox link refresh,
-USB in-order mode, the log viewer) was written by [temp-latif07](https://github.com/temp-latif07) in a fork.
+Debrid Manager is based on [torbox-ps5](https://github.com/roieeedouek/torbox-ps5). The download engine of its
+version 1.1 (curl_multi, the disk writer thread, connection control, link refresh, USB in-order mode) was written
+by [temp-latif07](https://github.com/temp-latif07) in a fork.
+
+The QR code is drawn by the QR Code generator library of [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library)
+(MIT license), in `web/qrcodegen.js`. The way the server survives rest mode and replaces a running copy follows
+[PS5 Homebrew Starter](https://github.com/MiladRTX/ps5-homebrew-starter), whose patterns come from Breeze.

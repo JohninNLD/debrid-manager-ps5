@@ -20,7 +20,7 @@
 const provider providers[PROV_COUNT] = {
     {"torbox", "TorBox", "torbox-key.txt"},
     {"realdebrid", "Real-Debrid", "realdebrid-token.txt"},
-    {"alldebrid", "AllDebrid", "alldebrid-key.txt"},
+    {"premiumize", "Premiumize", "premiumize-token.txt"},
 };
 
 static pthread_mutex_t g_cred_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -117,7 +117,7 @@ void net_apply(void *h) {
     struct curl_blob blob = {(void *)cacert_pem, cacert_pem_len, CURL_BLOB_NOCOPY};
     curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "torbox-ps5/" APP_VERSION);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, APP_NAME "/" APP_VERSION);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
     curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, big_rcvbuf);
     curl_easy_setopt(c, CURLOPT_SOCKOPTDATA, NULL);
@@ -221,6 +221,31 @@ int net_request(const char *method, const char *url, const char *bearer, const c
     if (rc == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
     else snprintf(err, errlen, "%s", curl_easy_strerror(rc));
     curl_slist_free_all(hdr);
+    curl_easy_cleanup(c);
+    return (int)status;
+}
+
+int net_json(const char *url, const char *json, sbuf *body, char *err, size_t errlen) {
+    CURL *c = curl_easy_init();
+    if (!c) {
+        snprintf(err, errlen, "curl init failed");
+        return 0;
+    }
+    struct curl_slist *hdr = curl_slist_append(NULL, "Content-Type: application/json");
+    struct curl_slist *hdr2 = hdr ? curl_slist_append(hdr, "Accept: application/json") : NULL;
+    net_apply(c);
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr2 ? hdr2 : hdr);
+    curl_easy_setopt(c, CURLOPT_COPYPOSTFIELDS, json ? json : "{}");
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, to_sbuf);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, body);
+    CURLcode rc = curl_easy_perform(c);
+    long status = 0;
+    if (rc == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    else snprintf(err, errlen, "%s", curl_easy_strerror(rc));
+    curl_slist_free_all(hdr2 ? hdr2 : hdr);
     curl_easy_cleanup(c);
     return (int)status;
 }

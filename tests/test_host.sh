@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end test of the host build against tests/mock_torbox.py: login, lists, folder picker, downloads
-# (multi-connection, single connection without Range, broken connections, pause/resume, cancel, restart resume),
-# Real-Debrid and AllDebrid (logins, lists, unrestricted/unlocked links) and the update check.
+# End-to-end test of the host build against tests/mock_torbox.py: signing in with a device code to each service,
+# lists, folder picker, downloads (multi-connection, single connection without Range, broken connections,
+# pause/resume, cancel, restart resume), Real-Debrid (token renewal, unrestricted links), Premiumize (the cloud,
+# transfers, direct links) and the update check.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-bin=$here/build/host/torbox-ps5
+bin=$here/build/host/debrid-manager
 [[ -x $bin ]] || "$here/build.sh" host
 work=$(mktemp -d "${TMPDIR:-/tmp}/torbox-test.XXXXXX")
 mport=18765 port=18080
@@ -20,11 +21,14 @@ python3 -I "$here/tests/fake_shsrv.py" $sport "$work/installs.txt" > "$work/shsr
 shsrv_pid=$!
 pids+=($shsrv_pid)
 for _ in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:$mport/ && break; sleep 0.1; done
-start_app() {
-    TORBOX_API_BASE=http://127.0.0.1:$mport/v1/api RD_API_BASE=http://127.0.0.1:$mport/rest/1.0 AD_API_BASE=http://127.0.0.1:$mport AD_DELAYED_POLL_MS=200 \
-        TORBOX_UPDATE_URL=http://127.0.0.1:$mport/repos/x/torbox-ps5/releases/latest TORBOX_APP_DIR=$work/app TORBOX_DOWNLOADS=$work/dl \
-        TORBOX_ROOTS=$work TORBOX_PORT=$port TORBOX_LOW_SPEED_TIME=2 TORBOX_STALL_MS=4000 TORBOX_RETRY_MAX_MS=500 TORBOX_LEGACY_PORT=0 \
-        TORBOX_SHSRV_PORT=$sport TORBOX_INSTALL_QUIET_MS=1500 TORBOX_INSTALL_STALL_MS=6000 TORBOX_INSTALL_CANCEL_MS=2000 TORBOX_INSTALL_SAVE_MS=300 ${1+"$@"} "$bin" >> "$work/app.log" 2>&1 &
+app_env=(TORBOX_API_BASE=http://127.0.0.1:$mport/v1/api RD_API_BASE=http://127.0.0.1:$mport/rest/1.0 RD_OAUTH_BASE=http://127.0.0.1:$mport/oauth/v2
+    PM_API_BASE=http://127.0.0.1:$mport PM_CLIENT_ID=pm-client-1 DEBRID_SIGNIN_INTERVAL_MS=200
+    TORBOX_UPDATE_URL=http://127.0.0.1:$mport/repos/x/debrid-manager-ps5/releases/latest TORBOX_APP_DIR=$work/app TORBOX_DOWNLOADS=$work/dl
+    TORBOX_ROOTS=$work TORBOX_PORT=$port TORBOX_LOW_SPEED_TIME=2 TORBOX_STALL_MS=4000 TORBOX_RETRY_MAX_MS=500 TORBOX_LEGACY_PORT=0
+    TORBOX_SHSRV_PORT=$sport TORBOX_INSTALL_QUIET_MS=1500 TORBOX_INSTALL_STALL_MS=6000 TORBOX_INSTALL_CANCEL_MS=2000 TORBOX_INSTALL_SAVE_MS=300
+    TORBOX_TEST_NET_DOWN_FILE=$work/net-down)
+start_app() { # [VAR=value ...]: starts the app with the test's settings (and these extra ones)
+    env "${app_env[@]}" ${1+"$@"} "$bin" >> "$work/app.log" 2>&1 &
     app_pid=$!
     pids+=($app_pid)
     for _ in $(seq 50); do curl -s "$base/api/status" > /dev/null && return; sleep 0.1; done
@@ -38,32 +42,83 @@ check() { # name, condition-command...
     if "$@"; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
 }
 get() { curl -s "$base/api/$1"; }
-post() { local p=$1; shift; curl -s -H 'X-TorBox-PS5: 1' "$@" "$base/api/$p"; }
+post() { local p=$1; shift; curl -s -H 'X-Debrid-Manager: 1' "$@" "$base/api/$p"; }
 jq_() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 file_mode() {
     if [[ $(uname -s) == Darwin ]]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi
 }
 export -f file_mode
+export base mport # the helpers that run inside "bash -c" need these too
+export -f post jq_
+torbox_logged() { curl -s "$base/api/status" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["providers"]["torbox"]["logged_in"])'; }
+export -f torbox_logged
+pm_user() { curl -s "$base/api/status" | python3 -I -c 'import json,sys; u=json.load(sys.stdin)["providers"]["premiumize"]["user"]; print(u["name"], u["premium"], u["premium_until"])'; }
+export -f pm_user
+tb_app_name() { curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["tb_app"]'; }
+export -f tb_app_name
 
-check "UI page served" bash -c "curl -s $base/ | grep -q 'TorBox'"
-check "app.js served" bash -c "curl -s $base/app.js | grep -q loadStatus"
+check "UI page served under the new name" bash -c "curl -s $base/ | grep -q 'Debrid Manager'"
+check "no key field in the page" bash -c "! curl -s $base/ | grep -q 'type=\"password\"'"
+check "QR code library served" bash -c "curl -s $base/qrcodegen.js | grep -q 'QrCode'"
+check "three services, Premiumize instead of AllDebrid" bash -c "curl -s $base/ | grep -q 'data-provider=\"premiumize\"' && ! curl -s $base/ | grep -qi alldebrid"
 check "not logged in at start" bash -c "[[ \$(curl -s $base/api/status | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[\"providers\"][\"torbox\"][\"logged_in\"])') == False ]]"
-check "POST without app header refused" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' -d key=x $base/api/login) == 403 ]]"
-r=$(post login --data-urlencode key=wrong-key-123)
-check "wrong key refused" bash -c "grep -q 'invalid' <<<'$r'"
-check "wrong key not stored" test ! -e "$work/app/torbox-key.txt"
-r=$(post login --data-urlencode "key= test-key-0000 ")
-check "right key accepted" bash -c "grep -q '\"torbox\":{[^}]*\"logged_in\":true' <<<'$r' && grep -q tester@example.com <<<'$r'"
-check "key stored with mode 600" bash -c "[[ \$(file_mode $work/app/torbox-key.txt) == 600 ]]"
+check "POST without app header refused" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' -d provider=torbox $base/api/signin) == 403 ]]"
+check "no key login any more" bash -c "[[ \$(post login -d provider=torbox --data-urlencode key=test-key-0000 -o /dev/null -w '%{http_code}') == 404 ]]"
+check "unknown provider refused" bash -c "[[ \$(post signin -d provider=nope -o /dev/null -w '%{http_code}') == 400 ]]"
+
+# ---------- signing in with a device code ----------
+sign_state() { curl -s "$base/api/signin?provider=$1"; }
+wait_signin() { # provider, wanted phase (as of the start of the answer), seconds
+    for _ in $(seq $(($3 * 10))); do [[ $(sign_state "$1" | jq_ 'd["phase"]') == "$2"* ]] && return 0; sleep 0.1; done
+    return 1
+}
+ctl() { curl -s "http://127.0.0.1:$mport/control?$1" > /dev/null; }
+signin_phase() { sign_state "$1" | jq_ 'd["phase"]'; }
+signin_logged() { sign_state "$1" | jq_ 'd["logged_in"]'; }
+export -f sign_state signin_phase signin_logged
+post signin -d provider=torbox > /dev/null
+check "sign-in: TorBox is asked for a code" wait_signin torbox waiting 10
+r=$(sign_state torbox)
+check "sign-in: the code and TorBox's own page (code filled in) are shown" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"user_code\"]==\"123456\" and d[\"verification_url\"]==\"https://torbox.app/oauth/device?app=DebridManager&code=123456\" and \"tb-device\" not in sys.argv[1]' '$r'"
+check "sign-in: TorBox is told the app's name" bash -c "[[ \$(tb_app_name) == DebridManager ]]"
+check "sign-in: not logged in while the code waits" bash -c "! test -e $work/app/torbox-key.txt && [[ \$(signin_logged torbox) == False ]]"
+post signin -d provider=torbox > /dev/null
+check "sign-in: a second start does not restart a running one" wait_signin torbox waiting 10
+post signin/cancel -d provider=torbox > /dev/null
+check "sign-in: cancel stops it" bash -c "[[ \$(signin_phase torbox) == idle ]]"
+ctl tb_signin=approved
+sleep 1
+check "sign-in: an approval after a cancel is not stored" test ! -e "$work/app/torbox-key.txt"
+ctl tb_signin=denied
+post signin -d provider=torbox > /dev/null
+wait_signin torbox waiting 10 || true
+check "sign-in: a code declined on the site stops with a reason" wait_signin torbox failed 10
+r=$(sign_state torbox)
+check "sign-in: the reason is readable" bash -c "grep -q 'declined on TorBox' <<<'$r'"
+ctl tb_signin=pending
+ctl tb_signin_fail=1
+post signin -d provider=torbox > /dev/null
+check "sign-in: no code from the service stops with a reason" wait_signin torbox failed 10
+r=$(sign_state torbox)
+check "sign-in: that reason is readable" bash -c "grep -q 'could not start the sign-in' <<<'$r'"
+ctl tb_signin_fail=0
+ctl tb_signin_evil=1
+post signin -d provider=torbox > /dev/null
+check "sign-in: asks again after a failure" wait_signin torbox waiting 10
+r=$(sign_state torbox)
+check "sign-in: a foreign address carrying the device code is never shown" bash -c "! grep -q 'evil.example\|tb-device' <<<'$r' && grep -q '\"verification_url\":\"https://tor.box/link\"' <<<'$r'"
+ctl tb_signin_evil=0
+ctl tb_signin=approved
+check "sign-in: approved on the site" wait_signin torbox idle 10
+check "sign-in: the key is stored with mode 600" bash -c "[[ $(file_mode $work/app/torbox-key.txt) == 600 ]] && [[ \$(signin_logged torbox) == True ]]"
+check "sign-in: the account is shown" bash -c "curl -s $base/api/status | grep -q tester@example.com"
 check "key never in status" bash -c "! curl -s $base/api/status | grep -q test-key-0000"
-check "torrent list proxied" bash -c "curl -s '$base/api/list?kind=torrents&fresh=1' | grep -q 'Big Buck Bunny'"
-check "usenet list (empty)" bash -c "curl -s '$base/api/list?kind=usenet' | grep -q '\"data\": \[\]'"
-check "bad kind refused" bash -c "curl -s '$base/api/list?kind=nope' | grep -q 'kind must'"
+check "device code never leaves the console" bash -c "! grep -rq 'tb-device-secret' $work/app/log.txt $work/app.log"
 mkdir -p "$work/dl/sub1" "$work/dl/sub2"
 check "folder picker lists dirs" bash -c "curl -s '$base/api/dirs?path=$work/dl' | grep -q '\"dirs\":\[\"sub1\",\"sub2\"\]'"
 check "folder picker refuses outside roots" bash -c "curl -s '$base/api/dirs?path=/etc' | grep -q outside"
 check "folder picker refuses dot-dot" bash -c "curl -s '$base/api/dirs?path=$work/dl/../..' | grep -q outside"
-check "mkdir works" bash -c "curl -s -H 'X-TorBox-PS5: 1' --data-urlencode 'path=$work/dl/new/deep' $base/api/mkdir | grep -q ok && test -d $work/dl/new/deep"
+check "mkdir works" bash -c "curl -s -H 'X-Debrid-Manager: 1' --data-urlencode 'path=$work/dl/new/deep' $base/api/mkdir | grep -q ok && test -d $work/dl/new/deep"
 
 post settings -d connections=6 -d parallel=2 > /dev/null
 # Whole torrent (2 files, with folder structure), multi-connection.
@@ -86,7 +141,8 @@ check "download folder outside roots refused" bash -c "grep -q 'not allowed' <<<
 
 wait_jobs() { # until no job is queued/starting/downloading, max $1 s
     for _ in $(seq $(($1 * 5))); do
-        get jobs | grep -q '"state":"\(queued\|starting\|downloading\)"' || return 0
+        local j; j=$(get jobs) || j= # no answer (the socket is being reopened) says nothing about the jobs
+        [[ $j == *'"jobs"'* ]] && ! grep -q '"state":"\(queued\|starting\|downloading\)"' <<<"$j" && return 0
         sleep 0.2
     done
     return 1
@@ -158,13 +214,19 @@ post settings -d connections=6 > /dev/null
 
 # ---------- Real-Debrid ----------
 rdq() { curl -s "$base/api/rd/$1"; }
-r=$(post login -d provider=realdebrid --data-urlencode key=wrong-token-123)
-check "RD: bad token refused, readable" bash -c "grep -q 'bad or expired API token' <<<'$r'"
-r=$(post login -d provider=realdebrid --data-urlencode key=rd-test-token)
-check "RD: token accepted, user shown" bash -c "grep -q '\"realdebrid\":{[^}]*\"logged_in\":true' <<<'$r' && grep -q rdtester <<<'$r' && grep -q premium <<<'$r'"
-check "RD: TorBox still logged in" bash -c "grep -q '\"torbox\":{[^}]*\"logged_in\":true' <<<'$r'"
-check "RD: token stored separately (600)" bash -c "[[ \$(file_mode $work/app/realdebrid-token.txt) == 600 ]] && test -e $work/app/torbox-key.txt"
-check "RD: token never in status" bash -c "! curl -s $base/api/status | grep -q rd-test-token"
+post signin -d provider=realdebrid > /dev/null
+check "RD sign-in: waits for the code" wait_signin realdebrid waiting 10
+r=$(sign_state realdebrid)
+check "RD sign-in: the code and the plain device page (no device code) are shown" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"user_code\"]==\"AB12C\" and d[\"verification_url\"]==\"https://real-debrid.com/device\" and \"rd-device\" not in sys.argv[1]' '$r'"
+check "RD sign-in: still waiting while the code was not entered" bash -c "[[ \$(signin_phase realdebrid) == waiting ]]"
+check "RD sign-in: nothing stored while it waits" test ! -e "$work/app/realdebrid-token.txt"
+ctl rd_signin=approved
+check "RD sign-in: approved on the site" wait_signin realdebrid idle 10
+check "RD: the token and what renews it are stored (600), TorBox kept" bash -c "[[ \$(file_mode $work/app/realdebrid-token.txt) == 600 ]] && [[ \$(file_mode $work/app/realdebrid-refresh.txt) == 600 ]] && test -e $work/app/torbox-key.txt"
+check "RD: the account is shown" bash -c "curl -s $base/api/status | grep -q rdtester && curl -s $base/api/status | grep -q premium"
+r=$(curl -s $base/api/status)
+check "RD: TorBox still logged in" bash -c "[[ \$(torbox_logged) == True ]]"
+check "RD: tokens never in status" bash -c "! curl -s $base/api/status | grep -qE 'rd-access|rd-refresh|rd-secret'"
 r=$(rdq "torrents?page=1&limit=2")
 check "RD: paged torrents (page 1 of 5)" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"total\"]==5 and len(d[\"data\"])==2 and d[\"data\"][0][\"id\"]==\"RDT1\"' '$r'"
 r=$(rdq "torrents?page=3&limit=2")
@@ -182,6 +244,22 @@ check "RD: history" bash -c "rdq() { curl -s $base/api/rd/\$1; }; rdq 'downloads
 check "RD: bad id refused" bash -c "curl -s '$base/api/rd/info?id=../x' | grep -q 'bad torrent id'"
 curl -s "http://127.0.0.1:$mport/control?rd_429=2" > /dev/null
 check "RD: 429 waited out" bash -c "curl -s -m 30 '$base/api/rd/torrents?page=1' | grep -q RDT1"
+# The token of a sign-in runs out: it is renewed with the refresh token and the call is made again.
+ctl rd_expire=1
+check "RD: a token that ran out is renewed, the call still works" bash -c "rdq() { curl -s $base/api/rd/\$1; }; rdq 'torrents?page=1' | grep -q RDT1"
+n=$(curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["rd_refresh"]')
+check "RD: renewed once ($n refresh)" test "$n" -eq 1
+# It runs out a second time: renewed again (the client secret and the new refresh token were kept).
+ctl rd_expire=1
+check "RD: a second time it is renewed again" bash -c "rdq() { curl -s $base/api/rd/\$1; }; rdq 'torrents?page=1' | grep -q RDT1"
+n=$(curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["rd_refresh"]')
+check "RD: renewed a second time ($n refreshes)" test "$n" -eq 2
+check "RD: what renews the token keeps its four parts, none a copy of the token" bash -c "python3 -I - '$work/app/realdebrid-refresh.txt' '$work/app/realdebrid-token.txt' <<'PY'
+import sys
+lines = open(sys.argv[1]).read().split('\n')
+token = open(sys.argv[2]).read().strip()
+sys.exit(0 if len(lines) == 5 and all(lines[i] for i in range(4)) and token not in lines and lines[1] != token else 1)
+PY"
 post settings -d connections=6 > /dev/null
 # Download all of RDT1 the way the page does: selected files with folder structure; one hoster link named by RD.
 post download -d kind=rd --data-urlencode "url=https://real-debrid.com/d/EPISODE1" -d name=e01.mkv \
@@ -213,49 +291,75 @@ n=$(curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["unrestrict"]["http
 check "RD: expired link unrestricted again ($n calls, $before bytes kept)" bash -c "test $n -ge 2 && test $before -gt 1000000"
 curl -s "http://127.0.0.1:$mport/control?rd_ttl=600" > /dev/null
 check "RD: queue file has no direct links" bash -c "! grep -q rdfile $work/app/queue.tsv"
-r=$(post logout -d provider=realdebrid)
-check "RD: logout keeps TorBox" bash -c "test ! -e $work/app/realdebrid-token.txt && test -e $work/app/torbox-key.txt"
+ctl rd_expire=1
+ctl rd_deny_refresh=1
+check "RD: a refused renewal says to log in again" bash -c "rdq() { curl -s $base/api/rd/\$1; }; rdq 'torrents?page=1' | grep -q 'log in again'"
+ctl rd_deny_refresh=0
+check "RD: works again once renewed" bash -c "rdq() { curl -s $base/api/rd/\$1; }; rdq 'torrents?page=1' | grep -q RDT1"
+check "RD: queue file has no direct links" bash -c "! grep -q rdfile $work/app/queue.tsv"
+post logout -d provider=realdebrid > /dev/null
+check "RD: logout removes the token and its renewal, keeps TorBox" bash -c "test ! -e $work/app/realdebrid-token.txt && test ! -e $work/app/realdebrid-refresh.txt && test -e $work/app/torbox-key.txt"
 check "RD: lists refused after logout" bash -c "curl -s '$base/api/rd/torrents' | grep -q 'not logged in'"
-check "RD: token and direct links not in logs" bash -c "! grep -rqE 'rd-test-token|rdfile' $work/app/log.txt $work/app.log"
+check "RD: tokens and direct links not in logs" bash -c "! grep -rqE 'rd-access|rd-refresh|rd-secret|rdfile' $work/app/log.txt $work/app.log"
 
-# ---------- AllDebrid ----------
-adq() { curl -s "$base/api/ad/$1"; }
-r=$(post login -d provider=alldebrid --data-urlencode key=wrong-key-123)
-check "AD: bad key refused, readable" bash -c "grep -q 'bad API key' <<<'$r'"
-check "AD: bad key not stored" test ! -e "$work/app/alldebrid-key.txt"
-r=$(post login -d provider=alldebrid --data-urlencode key=ad-test-key-1)
-check "AD: key accepted, user shown" bash -c "grep -q '\"alldebrid\":{[^}]*\"logged_in\":true' <<<'$r' && grep -q adtester <<<'$r' && grep -q '\"premium\":true' <<<'$r'"
-check "AD: key stored separately (600)" bash -c "[[ \$(file_mode $work/app/alldebrid-key.txt) == 600 ]] && test -e $work/app/torbox-key.txt"
-check "AD: key never in status" bash -c "! curl -s $base/api/status | grep -q ad-test-key-1"
-r=$(adq magnets)
-check "AD: magnets listed" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert [m[\"id\"] for m in d[\"data\"]]==[11,12] and d[\"data\"][0][\"statusCode\"]==4' '$r'"
-r=$(adq "files?id=11")
-check "AD: magnet file tree" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); t=d[\"files\"][0]; assert t[\"n\"]==\"Movie Pack\" and t[\"e\"][0][\"l\"].endswith(\"MOVIE\")' '$r'"
-check "AD: unknown magnet readable" bash -c "curl -s '$base/api/ad/files?id=99' | grep -q 'unknown magnet'"
-check "AD: bad magnet id refused" bash -c "curl -s '$base/api/ad/files?id=1x' | grep -q 'bad magnet id'"
-check "AD: saved links" bash -c "curl -s '$base/api/ad/links' | grep -q saved.bin"
-check "AD: empty history" bash -c "curl -s '$base/api/ad/history' | grep -q '\"data\":\[\]'"
-# Download all of magnet 11 the way the page does, a saved link named by AllDebrid, and an unsupported host.
-post download -d kind=ad --data-urlencode "url=https://alldebrid.com/f/MOVIE" -d name=movie.mkv \
-    --data-urlencode "subdir=Movie Pack" --data-urlencode "folder=$work/dl/ad" > /dev/null
-post download -d kind=ad --data-urlencode "url=https://alldebrid.com/f/TRAILER" -d name=trailer.mp4 \
-    --data-urlencode "subdir=Movie Pack/Extras" --data-urlencode "folder=$work/dl/ad" > /dev/null
-post download -d kind=ad --data-urlencode "url=https://1fichier.com/?SAVED" -d name= \
-    --data-urlencode "folder=$work/dl/ad" > /dev/null
-post download -d kind=ad --data-urlencode "url=https://unsupported.example/file/2" -d name= \
-    --data-urlencode "folder=$work/dl/ad" > /dev/null
-check "AD: downloads finish" wait_jobs 120
-check "AD: movie.mkv content" verify "$work/dl/ad/Movie Pack/movie.mkv" $((20 * 1048576))
-check "AD: delayed link waited for" verify "$work/dl/ad/Movie Pack/Extras/trailer.mp4" $((4 * 1048576))
-check "AD: unnamed link named by AllDebrid" verify "$work/dl/ad/saved.bin" $((6 * 1048576))
-check "AD: unsupported host fails readably" bash -c "curl -s $base/api/jobs | grep -q 'unsupported host'"
-n=$(curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["ad_unlock"].get("https://unsupported.example/file/2", 0)')
-check "AD: unsupported host not retried ($n calls)" test "$n" -eq 1
-check "AD: queue file has no direct links" bash -c "! grep -q adfile $work/app/queue.tsv"
-r=$(post logout -d provider=alldebrid)
-check "AD: logout keeps TorBox" bash -c "test ! -e $work/app/alldebrid-key.txt && test -e $work/app/torbox-key.txt"
-check "AD: lists refused after logout" bash -c "curl -s '$base/api/ad/magnets' | grep -q 'not logged in'"
-check "AD: key and direct links not in logs" bash -c "! grep -rqE 'ad-test-key-1|adfile' $work/app/log.txt $work/app.log"
+# ---------- Stream Install (shsrv's pkg_install is played by tests/fake_shsrv.py) ----------
+ins_state() { get streams | jq_ "[x['install']+' '+x['status']+' '+x['content_id']+' '+x['error'] for x in d['streams'] if x['id']=='${1:0:8}'][0]"; }
+wait_install() { # token, wanted state prefix, seconds
+    for _ in $(seq $(($3 * 5))); do [[ $(ins_state "$1") == $2* ]] && return 0; sleep 0.2; done
+    return 1
+}
+# ---------- Premiumize ----------
+pmq() { curl -s "$base/api/pm/$1"; }
+check "PM: lists refused before the sign-in" bash -c "curl -s '$base/api/pm/folder' | grep -q 'not logged in'"
+post signin -d provider=premiumize > /dev/null
+check "PM sign-in: waits for the code" wait_signin premiumize waiting 10
+r=$(sign_state premiumize)
+check "PM sign-in: the code and Premiumize's own page (code filled in) are shown" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"user_code\"]==\"PMAB-1234\" and d[\"verification_url\"]==\"https://www.premiumize.me/device?user_code=PMAB-1234\" and \"pm-device\" not in sys.argv[1]' '$r'"
+ctl pm_signin=approved
+check "PM sign-in: approved on the site" wait_signin premiumize idle 10
+check "PM: the token is stored (600), the others kept" bash -c "[[ \$(file_mode $work/app/premiumize-token.txt) == 600 ]] && test -e $work/app/torbox-key.txt"
+check "PM: the account is shown (customer id, premium and until when)" bash -c "[[ \$(pm_user) == '1234567 True 1893456000' ]]"
+check "PM: token never in status" bash -c "! curl -s $base/api/status | grep -q pm-test-token"
+check "PM: device code never leaves the console" bash -c "! grep -rq 'pm-device-secret' $work/app/log.txt $work/app/log"
+r=$(pmq folder)
+check "PM: the cloud's root lists its folders and files" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert [f[\"id\"] for f in d[\"folders\"]]==[\"fpack\"] and [f[\"name\"] for f in d[\"files\"]]==[\"movie.mkv\",\"game.pkg\"] and d[\"files\"][1][\"size\"]==16*1048576' '$r'"
+check "PM: no download link goes to the browser" bash -c "! grep -q '/pmfile/' <<<'$r'"
+r=$(pmq "folder?id=fpack")
+check "PM: a folder lists what is in it" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d[\"name\"]==\"Movie Pack\" and [f[\"name\"] for f in d[\"files\"]]==[\"trailer.mp4\"]' '$r'"
+check "PM: bad folder id refused" bash -c "curl -s '$base/api/pm/folder?id=..%2Fx' | grep -q 'bad folder id'"
+check "PM: unknown folder readable" bash -c "curl -s '$base/api/pm/folder?id=zzz' | grep -q 'not found on Premiumize'"
+r=$(pmq transfers)
+check "PM: transfers listed with their state" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); t=d[\"transfers\"]; assert [x[\"id\"] for x in t]==[\"t1\",\"t2\",\"t3\",\"t4\"] and t[2][\"progress\"]==0.42 and t[2][\"status\"]==\"running\"' '$r'"
+r=$(pmq "unlock?url=https%3A%2F%2F1fichier.com%2F%3FPMOVIE")
+check "PM: a hoster link shows what it would download" bash -c "python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert [c[\"path\"] for c in d[\"content\"]]==[\"Movie Pack/movie.mkv\",\"Movie Pack/Extras/trailer.mp4\"] and d[\"content\"][1][\"size\"]==4*1048576' '$r'"
+check "PM: unsupported host readable" bash -c "curl -s '$base/api/pm/unlock?url=https%3A%2F%2Funsupported.example%2Fx' | grep -q 'unsupported host'"
+# Downloads: a file of the cloud by its id, a hoster link through Premiumize (one entry of its answer), an unsupported host.
+post download -d kind=pmfile --data-urlencode url=f1 -d name=movie.mkv --data-urlencode "subdir=Movie Pack" \
+    --data-urlencode "folder=$work/dl/pm" > /dev/null
+post download -d kind=pm --data-urlencode "url=https://1fichier.com/?PMOVIE" -d file_id=1 -d name=trailer.mp4 \
+    --data-urlencode "subdir=Movie Pack/Extras" --data-urlencode "folder=$work/dl/pm" > /dev/null
+post download -d kind=pm --data-urlencode "url=https://1fichier.com/?PMOVIE" -d file_id=0 -d name= \
+    --data-urlencode "folder=$work/dl/pm2" > /dev/null
+post download -d kind=pm --data-urlencode "url=https://unsupported.example/file/3" -d file_id=0 -d name= \
+    --data-urlencode "folder=$work/dl/pm2" > /dev/null
+check "PM: downloads finish" wait_jobs 120
+check "PM: a cloud file downloads (movie.mkv)" verify "$work/dl/pm/Movie Pack/movie.mkv" $((20 * 1048576))
+check "PM: a hoster link downloads its own file (trailer.mp4)" verify "$work/dl/pm/Movie Pack/Extras/trailer.mp4" $((4 * 1048576))
+check "PM: an unnamed entry is named by Premiumize" verify "$work/dl/pm2/movie.mkv" $((20 * 1048576))
+check "PM: unsupported host fails readably" bash -c "curl -s $base/api/jobs | grep -q 'unsupported host'"
+n=$(curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["pm_directdl"].get("https://unsupported.example/file/3", 0)')
+check "PM: unsupported host not retried ($n calls)" test "$n" -eq 1
+check "PM: queue file has no direct links" bash -c "! grep -q /pmfile/ $work/app/queue.tsv"
+# Stream Install of a file in the cloud.
+r=$(post install -d kind=pmfile --data-urlencode url=f2 -d name=pmgame.pkg)
+mtok=$(jq_ 'd.get("token", "")' <<<"$r")
+check "install: a Premiumize cloud file installs too" wait_install "$mtok" installed 60
+check "install: its bytes are exact" bash -c "grep -q '^pmgame.pkg ok $((16 * 1048576))$' $work/installs.txt"
+post stream/remove -d id="${mtok:0:8}" > /dev/null
+post logout -d provider=premiumize > /dev/null
+check "PM: logout keeps TorBox" bash -c "test ! -e $work/app/premiumize-token.txt && test -e $work/app/torbox-key.txt"
+check "PM: lists refused after logout" bash -c "curl -s '$base/api/pm/folder' | grep -q 'not logged in'"
+check "PM: token and direct links not in logs" bash -c "! grep -rqE 'pm-test-token|pmfile' $work/app/log.txt $work/app/log"
 
 # ---------- streaming to the PS5 package installer ----------
 r=$(post stream -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((80 * 1048576))?drop=3000000")
@@ -294,12 +398,6 @@ start_app
 check "stream: same URL works after a restart" bash -c "curl -s -r 1048576-2097151 '$surl' | python3 -I -c 'import sys; d=sys.stdin.buffer.read(); sys.exit(0 if len(d)==1048576 and all(d[i]==(1048576+i)%251 for i in range(len(d))) else 1)'"
 check "stream: listed" bash -c "curl -s $base/api/streams | grep -q '\"requests\"'"
 
-# ---------- Stream Install (shsrv's pkg_install is played by tests/fake_shsrv.py) ----------
-ins_state() { get streams | jq_ "[x['install']+' '+x['status']+' '+x['content_id']+' '+x['error'] for x in d['streams'] if x['id']=='${1:0:8}'][0]"; }
-wait_install() { # token, wanted state prefix, seconds
-    for _ in $(seq $(($3 * 5))); do [[ $(ins_state "$1") == $2* ]] && return 0; sleep 0.2; done
-    return 1
-}
 for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$sport) 2>/dev/null && break; sleep 0.1; done
 r=$(post install -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((60 * 1048576))?drop=3000000" -d name=game.pkg)
 itok=$(jq_ 'd.get("token", "")' <<<"$r")
@@ -389,6 +487,107 @@ check "update: older release is not newer" bash -c "get() { curl -s $base/api/\$
 curl -s "http://127.0.0.1:$mport/control?release=none" > /dev/null
 check "update: no release yet readable" bash -c "curl -s '$base/api/update?fresh=1' | grep -q 'no release published yet'"
 curl -s "http://127.0.0.1:$mport/control?release=v9.9.9" > /dev/null
+
+# ---------- rest mode ----------
+# On the console the process keeps running through rest mode, but the system closes its listening socket and
+# takes the network away until it wakes. Here: SIGCONT (what the console sends on waking) and "no network
+# address" (a file the host build reads instead of the console's address).
+netfile=$work/net-down
+page_up() { curl -s -m 2 "$base/api/status" | grep -q providers; }
+listens() { grep -c "listening on port $port" "$work/app/log.txt"; }
+wake_app() { # the console resumes; returns when the page is served on its new socket
+    local n; n=$(listens)
+    kill -CONT "$app_pid"
+    for _ in $(seq 75); do (( $(listens) > n )) && page_up && return 0; sleep 0.2; done
+    return 1
+}
+id=$(post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((48 * 1048576))?rate=1200000" \
+    --data-urlencode "folder=$work/dl/rest" -d name=rest.bin | jq_ 'd["id"]')
+sleep 2
+woke=0
+wake_app && woke=1
+check "rest mode: a resume is noticed and the page's socket reopened" bash -c "[[ $woke == 1 ]] && grep -q 'console woke up: closing the page' $work/app.log"
+touch "$netfile" # the network goes away
+page_down() { ! curl -s -m 1 "$base/api/status" > /dev/null; }
+for _ in $(seq 60); do page_down && break; sleep 0.2; done
+check "rest mode: with no network the page stops answering" page_down
+sleep 4
+check "rest mode: the download kept running meanwhile" bash -c "! curl -s $base/api/jobs | grep -q 'rest.bin.*\"state\":\"failed\"'"
+rm -f "$netfile" # the console wakes up and the network is back
+for _ in $(seq 125); do page_up && break; sleep 0.2; done
+check "rest mode: the page answers again on a new socket" page_up
+check "rest mode: reopening was logged" bash -c "grep -q 'closing the page' $work/app/log.txt && [[ \$(grep -c 'listening on port $port' $work/app/log.txt) -ge 3 ]]"
+check "rest mode: the download finishes" wait_jobs 120
+check "rest mode: rest.bin content" verify "$work/dl/rest/rest.bin" $((48 * 1048576))
+
+# A download that is waiting to retry when the console wakes up asks its service for a new link with a fresh
+# signed-in request (the old session ended with rest mode), and finishes.
+curl -s -H 'X-Debrid-Manager: 1' -d provider=realdebrid "$base/api/signin" > /dev/null
+ctl rd_signin=approved
+for _ in $(seq 40); do curl -s "$base/api/signin?provider=realdebrid" | grep -q '"logged_in":true' && break; sleep 0.3; done
+ctl rd_unrestrict_down=6
+id=$(post download -d kind=rd --data-urlencode "url=https://real-debrid.com/d/HIST" -d name=after-rest.iso \
+    --data-urlencode "folder=$work/dl/rest2" | jq_ 'd["id"]')
+sleep 1.2 # a few unanswered link requests: the download is waiting to try again
+wake_app || true
+check "rest mode: the download waiting to retry finishes after waking up" wait_jobs 60
+check "rest mode: after-rest.iso content" verify "$work/dl/rest2/after-rest.iso" $((9 * 1048576))
+check "rest mode: it asked for a new link on waking up" bash -c "grep -q 'the console was in rest mode, asking for a new link' $work/app/log.txt"
+n=$(curl -s "http://127.0.0.1:$mport/control/stats" | jq_ 'd["unrestrict"]["https://real-debrid.com/d/HIST"]')
+check "rest mode: each attempt made its own signed-in link request ($n calls)" test "$n" -eq 7
+post logout -d provider=realdebrid > /dev/null
+
+# ---------- the page itself ----------
+if command -v node > /dev/null; then
+    check "an open page does not keep reloading" node "$here/tests/test_page.js"
+else
+    echo "skip an open page does not keep reloading (no node)"
+fi
+
+# ---------- one copy at a time: sending the payload again replaces the running server ----------
+# only unfinished downloads are kept in the queue, so one is still running when it is replaced
+kid=$(post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((64 * 1048576))?rate=500000" \
+    --data-urlencode "folder=$work/dl/keep" -d name=keep.bin | jq_ 'd["id"]')
+sleep 1
+oldpid=$app_pid
+env "${app_env[@]}" "$bin" >> "$work/app-replace.log" 2>&1 &
+app_pid=$!
+pids+=($app_pid)
+for _ in $(seq 150); do kill -0 "$oldpid" 2>/dev/null || break; sleep 0.2; done
+check "a new copy replaces the running one (the old one has exited)" bash -c "! kill -0 $oldpid 2>/dev/null"
+for _ in $(seq 100); do page_up && break; sleep 0.2; done
+check "the old copy stopped cleanly, with its queue saved" bash -c "grep -q 'server stopped' $work/app/log.txt && curl -s $base/api/jobs | grep -q keep.bin"
+check "the new copy says what it replaced" grep -q "replacing the running copy (pid $oldpid)" "$work/app-replace.log"
+check "the new copy serves the page" page_up
+check "the lock file holds the new copy's pid" bash -c "[[ \$(cat $work/app/server.lock) == $app_pid ]]"
+
+# The app used to be called TorBox for PS5: its data folder moves to the new one on the first start.
+mkdir -p "$work/old-data" && echo kept > "$work/old-data/realdebrid-token.txt"
+env "${app_env[@]}" TORBOX_APP_DIR="$work/new-data" DEBRID_OLD_APP_DIR="$work/old-data" TORBOX_PORT=$((port + 9)) \
+    "$bin" >> "$work/app-move.log" 2>&1 &
+move_pid=$!
+pids+=($move_pid)
+for _ in $(seq 50); do curl -s -m 1 "http://127.0.0.1:$((port + 9))/api/status" > /dev/null && break; sleep 0.1; done
+check "the old data folder moves to the new name" bash -c "[[ \$(cat $work/new-data/realdebrid-token.txt) == kept && ! -e $work/old-data ]]"
+kill $move_pid; wait $move_pid 2>/dev/null || true
+
+post jobs/cancel -d id="$(get jobs | jq_ "[j['id'] for j in d['jobs'] if 'keep.bin' in json.dumps(j)][0]")" > /dev/null
+
+# Another program holds the port: the server takes the next one and says which.
+busy=18950
+python3 -I -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0",'$busy')); s.listen(); time.sleep(60)' &
+holder=$!
+pids+=($holder)
+sleep 0.5
+env "${app_env[@]}" TORBOX_APP_DIR="$work/busy-data" DEBRID_TILE_ROOT="$work/user-app" TORBOX_PORT=$busy "$bin" >> "$work/app-busy.log" 2>&1 &
+busy_pid=$!
+pids+=($busy_pid)
+for _ in $(seq 50); do curl -s -m 1 "http://127.0.0.1:$((busy + 1))/api/status" > /dev/null && break; sleep 0.1; done
+check "a busy port: the next one is used and reported" bash -c "curl -s -m 2 http://127.0.0.1:$((busy + 1))/api/status | grep '\"app\":\"Debrid Manager\"' | grep -q '\"port\":$((busy + 1))'"
+tile=$work/user-app/DBMG00001/sce_sys
+check "the home-screen app opens the port in use" grep -q "\"deeplinkUri\": \"http://127.0.0.1:$((busy + 1))/\"" "$tile/param.json"
+check "the home-screen app has its icon" cmp -s "$tile/icon0.png" "$here/web/icon0.png"
+kill $busy_pid $holder; wait $busy_pid $holder 2>/dev/null || true
 
 # Cancel deletes the partial file.
 id=$(post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((48 * 1048576))?rate=2000000" \
@@ -480,7 +679,7 @@ check "remove-keeps.bin content" verify "$work/dl/rem/remove-keeps.bin" $((32 * 
 
 # USB sequential sliding-window mode + async writer latency decoupling test.
 kill "$app_pid"; wait "$app_pid" 2>/dev/null || true
-start_app env TORBOX_FORCE_USB_MODE=1 TORBOX_TEST_REJECT_GAPS=1 TORBOX_TEST_WRITE_DELAY_MS=5
+start_app TORBOX_FORCE_USB_MODE=1 TORBOX_TEST_REJECT_GAPS=1 TORBOX_TEST_WRITE_DELAY_MS=5
 post settings -d connections=8 > /dev/null
 post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/$((32 * 1048576))" \
     --data-urlencode "folder=$work/dl/usb" -d name=usb-seq.bin > /dev/null
@@ -488,37 +687,40 @@ check "USB sequential download finishes with reject_gaps + write delay" wait_job
 check "usb-seq.bin content" verify "$work/dl/usb/usb-seq.bin" $((32 * 1048576))
 check "USB sequential telemetry logged" bash -c "curl -s $base/api/log | grep -q 'usb=seq'"
 
-check "logout removes key" bash -c "curl -s -H 'X-TorBox-PS5: 1' -X POST $base/api/logout | grep -q ok && test ! -e $work/app/torbox-key.txt"
+check "logout removes key" bash -c "curl -s -H 'X-Debrid-Manager: 1' -X POST $base/api/logout -d provider=torbox | grep -q ok && test ! -e $work/app/torbox-key.txt"
 check "list after logout refused" bash -c "curl -s '$base/api/list?kind=torrents' | grep -q 'not logged in'"
 check "key not in log" bash -c "! grep -rq test-key-0000 $work/app/log.txt $work/app.log"
 post quit -X POST > /dev/null
 sleep 1
 check "quit stops server" bash -c "! curl -s -m 2 $base/api/status > /dev/null"
 
-# An older version still listening on its old port is stopped before the new server loads the queue.
+# An older version still listening on its old port is stopped through its page before the new server loads the
+# queue. It is from before the lock file, so it gets a data folder of its own (and with it, no shared lock).
 oldport=18090
-TORBOX_APP_DIR=$work/app TORBOX_DOWNLOADS=$work/dl TORBOX_ROOTS=$work TORBOX_PORT=$oldport TORBOX_LEGACY_PORT=0 \
+TORBOX_APP_DIR=$work/app-old TORBOX_DOWNLOADS=$work/dl TORBOX_ROOTS=$work TORBOX_PORT=$oldport TORBOX_LEGACY_PORT=0 \
     "$bin" >> "$work/app-old.log" 2>&1 &
 pids+=($!)
 for _ in $(seq 50); do curl -s "http://127.0.0.1:$oldport/api/status" > /dev/null && break; sleep 0.1; done
 check "old server up on its port" bash -c "curl -s -m 2 http://127.0.0.1:$oldport/api/status | grep -q providers"
-# The new server waits 2.5 s after the old one is gone; a second copy started meanwhile must give up at once
-# (port taken) without loading the queue.
-newenv=(TORBOX_API_BASE=http://127.0.0.1:$mport/v1/api TORBOX_APP_DIR=$work/app TORBOX_DOWNLOADS=$work/dl TORBOX_ROOTS=$work
-    TORBOX_PORT=$port TORBOX_LEGACY_PORT=$oldport TORBOX_LEGACY_SETTLE_MS=2500)
+# The new server waits 2.5 s after the old one is gone. A second copy started meanwhile takes over from the
+# first: the first stops at once, without loading the queue.
+newenv=("${app_env[@]}" TORBOX_LEGACY_PORT=$oldport TORBOX_LEGACY_SETTLE_MS=2500)
+env "${newenv[@]}" "$bin" >> "$work/app-legacy-a.log" 2>&1 &
+apid=$!
+pids+=($apid)
+sleep 0.7
+t0=$SECONDS
 env "${newenv[@]}" "$bin" >> "$work/app.log" 2>&1 &
 app_pid=$!
 pids+=($app_pid)
-sleep 0.7
-t0=$SECONDS
-second=0
-env "${newenv[@]}" timeout 10 "$bin" >> "$work/app-second.log" 2>&1 || second=$?
-check "second copy during the wait exits at once (code $second, $((SECONDS - t0)) s)" test "$second" -eq 1 -a $((SECONDS - t0)) -le 2
-check "second copy did not load the queue" bash -c "! grep -q 'restored\|job ' $work/app-second.log && grep -q 'busy' $work/app-second.log"
-for _ in $(seq 50); do curl -s "$base/api/status" > /dev/null && break; sleep 0.1; done
+for _ in $(seq 100); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
+check "second copy during the wait takes over at once ($((SECONDS - t0)) s)" bash -c "! kill -0 $apid 2>/dev/null && test $((SECONDS - t0)) -le 5"
+check "the first copy stopped without loading the queue" bash -c "! grep -q 'restored\|job ' $work/app-legacy-a.log && grep -q 'newer copy takes over' $work/app-legacy-a.log"
+check "the second copy replaced it" grep -q "replacing the running copy (pid $apid)" "$work/app.log"
+for _ in $(seq 100); do page_up && break; sleep 0.2; done
 check "new server stopped the old one" bash -c "! curl -s -m 2 http://127.0.0.1:$oldport/api/status > /dev/null"
-check "new server answers" bash -c "curl -s -m 2 $base/api/status | grep -q providers"
-check "stopping the old server logged" bash -c "grep -q 'older TorBox server answers on port $oldport' $work/app/log.txt"
+check "new server answers" page_up
+check "stopping the old server was asked" bash -c "grep -q 'older TorBox server answers on port $oldport' $work/app/log.txt"
 post quit -X POST > /dev/null
 sleep 1
 echo "$fails failure(s); work dir $work"

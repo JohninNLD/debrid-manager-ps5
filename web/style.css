@@ -33,8 +33,7 @@ button.primary { background: var(--accent); color: var(--accent-text); border-co
 button.small { padding: 5px 10px; font-size: 13px; }
 button.link { border: 0; background: none; color: var(--accent); padding: 6px 8px; }
 button.danger, .danger { color: var(--danger); }
-#login-form, .row { display: flex; gap: 8px; align-items: center; }
-#login-form { margin: 10px 0; }
+.row { display: flex; gap: 8px; align-items: center; }
 .grow { flex: 1; min-width: 0; }
 .muted { color: var(--muted); } .small { font-size: 13px; }
 .error { color: var(--danger); min-height: 1em; margin: 6px 0 0; }
@@ -88,3 +87,9 @@ code { font-size: 13px; overflow-wrap: anywhere; }
 .update a { font-weight: 600; }
 .links-note { font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
 .logview { margin: 0; padding: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; overflow: auto; flex: 1; min-height: 220px; max-height: 65vh; font-size: 12px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.signin { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+.signin canvas { width: 240px; height: 240px; max-width: 100%; background: #ffffff; border-radius: 10px; border: 1px solid var(--line); flex: none; }
+.signin > div { flex: 1; min-width: 240px; } /* beside the QR code when there is room, under it on a phone */
+.signin-lead { margin: 0 0 6px; }
+.signin-code { font-size: 34px; font-weight: 700; letter-spacing: .12em; margin: 0 0 6px; overflow-wrap: anywhere; }
+.signin + button { margin-bottom: 6px; }

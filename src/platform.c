@@ -1,10 +1,12 @@
-// Platform layer: PS5 payload (elfldr), PS5 title (PS5_TITLE) and a Linux/host build for testing.
+// Platform layer: PS5 payload (elfldr) and a Linux/host build for testing.
 #include "app.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -24,21 +26,34 @@ typedef struct notify_request {
 } notify_request_t;
 int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
 int sceKernelDebugOutText(int channel, const char *text);
+// weak: on a firmware without it the address is NULL, and the payload still loads.
+int sceKernelSetProcessName(const char *name) __attribute__((weak));
 #endif
 
 static char g_app_dir[512];
 static char g_default_folder[512];
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// The app was called TorBox for PS5: its data (sign-ins, queue, settings) moves to the new folder once.
+// If the move fails, the old folder stays in use, so nothing is lost.
+static void adopt_old_dir(const char *old) {
+    struct stat st;
+    if (stat(g_app_dir, &st) == 0 || stat(old, &st) != 0) return;
+    if (rename(old, g_app_dir) != 0) snprintf(g_app_dir, sizeof g_app_dir, "%s", old);
+}
+
 void plat_init(void) {
 #ifdef __PROSPERO__
-    snprintf(g_app_dir, sizeof g_app_dir, "/data/torbox-ps5");
-    snprintf(g_default_folder, sizeof g_default_folder, "/data/torbox-downloads");
+    snprintf(g_app_dir, sizeof g_app_dir, "/data/debrid-manager");
+    snprintf(g_default_folder, sizeof g_default_folder, "/data/debrid-downloads");
+    adopt_old_dir("/data/torbox-ps5");
 #else
     const char *dir = getenv("TORBOX_APP_DIR");
     const char *dl = getenv("TORBOX_DOWNLOADS");
-    snprintf(g_app_dir, sizeof g_app_dir, "%s", dir ? dir : "./torbox-data");
-    snprintf(g_default_folder, sizeof g_default_folder, "%s", dl ? dl : "./torbox-data/downloads");
+    snprintf(g_app_dir, sizeof g_app_dir, "%s", dir ? dir : "./debrid-data");
+    snprintf(g_default_folder, sizeof g_default_folder, "%s", dl ? dl : "./debrid-data/downloads");
+    const char *old = getenv("DEBRID_OLD_APP_DIR"); // tests the move of the old data folder
+    if (old) adopt_old_dir(old);
 #endif
     mkdir_p(g_app_dir);
 }
@@ -47,9 +62,7 @@ const char *plat_app_dir(void) { return g_app_dir; }
 const char *plat_default_folder(void) { return g_default_folder; }
 
 const char *plat_mode(void) {
-#if defined(PS5_TITLE)
-    return "title";
-#elif defined(__PROSPERO__)
+#ifdef __PROSPERO__
     return "payload";
 #else
     return "host";
@@ -63,7 +76,7 @@ void plat_log(const char *fmt, ...) {
     time_t t = tv.tv_sec;
     struct tm tm;
     localtime_r(&t, &tm);
-    int n = snprintf(line, sizeof line, "%02d:%02d:%02d [torbox] ", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    int n = snprintf(line, sizeof line, "%02d:%02d:%02d [debrid] ", tm.tm_hour, tm.tm_min, tm.tm_sec);
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line + n, sizeof line - n - 2, fmt, ap);
@@ -148,6 +161,40 @@ void plat_local_ip(char *out, size_t len) {
         if (!getsockname(s, (struct sockaddr *)&a, &l)) inet_ntop(AF_INET, &a.sin_addr, out, len);
     }
     close(s);
+}
+
+void plat_local_ipv4(char *out, size_t len) {
+    if (!len) return;
+    out[0] = 0;
+#ifndef __PROSPERO__
+    const char *f = getenv("TORBOX_TEST_NET_DOWN_FILE"); // host tests stand in for "the network is away"
+    if (f && !access(f, F_OK)) return;
+#endif
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return;
+    for (struct ifaddrs *i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK))
+            continue;
+        struct in_addr a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr;
+        if (a.s_addr == 0) continue; // 0.0.0.0: waking up, the network has no address yet
+        inet_ntop(AF_INET, &a, out, (socklen_t)len);
+        break;
+    }
+    freeifaddrs(list);
+}
+
+int plat_net_online(void) {
+    char a[INET_ADDRSTRLEN];
+    plat_local_ipv4(a, sizeof a);
+    return a[0] != 0;
+}
+
+void plat_set_process_name(const char *name) {
+#ifdef __PROSPERO__
+    if (sceKernelSetProcessName) sceKernelSetProcessName(name); // loaders name every payload "payload.elf"
+#else
+    (void)name;
+#endif
 }
 
 int plat_start_thread(void *(*fn)(void *), void *arg) {
