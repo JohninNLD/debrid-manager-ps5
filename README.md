@@ -1,4 +1,4 @@
-# TorBox for PS5
+# Debrid Managerfor PS5
 
 Browse your [TorBox](https://torbox.app), [Real-Debrid](https://real-debrid.com) and
 [AllDebrid](https://alldebrid.com) accounts and download their
