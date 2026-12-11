@@ -133,11 +133,13 @@ function folder() { return state.status.default_folder; }
 async function loadSettings() {
   let s;
   try { s = await api("settings"); } catch (e) { return; }
+  const dateChanged = (state.settings && state.settings.date_order === 1) !== (s.date_order === 1);
   state.settings = s;
   state.status.default_folder = s.folder;
   state.free = s.free;
   state.storageAt = Date.now();
   renderSettings();
+  if (dateChanged && state.view === "provider") renderList();
 }
 
 function driveLabel(path) {
@@ -159,6 +161,7 @@ function renderSettings() {
   $("#auto-remove").checked = !!s.auto_remove_completed;
   $("#connections").value = String(s.connections);
   $("#parallel").value = String(s.parallel);
+  $("#date-order").value = String(s.date_order === 1 ? 1 : 0);
 }
 
 async function saveSettings(change) {
@@ -176,6 +179,7 @@ for (const [id, key] of [["#unpack", "unpack"], ["#delete-archives", "delete"], 
   $(id).addEventListener("change", () => saveSettings({ [key]: $(id).checked ? "1" : "0" }));
 for (const [id, key] of [["#connections", "connections"], ["#parallel", "parallel"]])
   $(id).addEventListener("change", () => saveSettings({ [key]: $(id).value }));
+$("#date-order").addEventListener("change", () => saveSettings({ date_order: $("#date-order").value }));
 document.querySelectorAll(".change-folder").forEach((b) => b.addEventListener("click", async () => {
   const path = await pickFolder(folder());
   if (path && await saveSettings({ folder: path })) toast("Downloads now go to " + path);
@@ -284,6 +288,9 @@ function render() {
   $("#quick").classList.toggle("hidden", state.view === "settings");
   $("#library-tools").classList.toggle("hidden", !mine || (!p.logged_in && !state.all));
   $("#eyebrow").textContent = mine ? "YOUR LIBRARY" : state.view === "downloads" ? "ON YOUR CONSOLE" : "MAKE IT YOURS";
+  $("#page-title").classList.toggle("hidden", mine);
+  $("#page-subtitle").classList.toggle("hidden", mine);
+  $("#list-status").classList.toggle("hidden", !mine || (!p.logged_in && !state.all));
   $("#page-title").textContent = mine ? (state.all ? "All providers" : P.title) : state.view === "downloads" ? "Downloads" : "Settings";
   $("#page-subtitle").textContent = mine ? state.all ? "Search your connected libraries." : state.provider === "torbox" ? "Torrents, web downloads and usenet. Together." : state.provider === "realdebrid" ? "Torrents and download history. One library." : "Cloud downloads and transfers. One library." : state.view === "downloads" ? "Downloads, installs and unpacking in one place." : "Your destination, preferences and connected accounts.";
   $("#filter").placeholder = state.view === "downloads" ? "Search downloads" : state.all ? "Search all providers" : "Search " + P.title;
@@ -471,7 +478,23 @@ function currentLibrary() {
       items.push(...Library.mergePremiumize(cloud,transfers));
     }else items.push(...rows.flat());
   }
-  return items.filter(wanted).sort(Library.compare(state.sort));
+  return items.filter(libraryReady).filter(wanted).sort(Library.compare(state.sort));
+}
+
+function libraryReady(it) {
+  if (it._provider === "torbox") return !!(it.download_present || it.download_finished) && Array.isArray(it.files) && it.files.length > 0;
+  if (it._source === "rd-torrents") return it.status === "downloaded" && Array.isArray(it.links) && it.links.length > 0;
+  if (it._source === "rd-history") return !!it.link;
+  if (it._source === "pm-transfers") return ["finished", "seeding"].includes(it.status) && !!(it.file_id || it.folder_id);
+  return true;
+}
+
+function formatLibraryDate(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  const day = String(date.getDate()).padStart(2, "0"), month = String(date.getMonth() + 1).padStart(2, "0");
+  return (state.settings && state.settings.date_order === 1 ? month + "/" + day : day + "/" + month) + "/" + String(date.getFullYear()).slice(-2);
 }
 
 function renderRecord(it) {
@@ -497,7 +520,6 @@ function renderList() {
   $("#more").classList.toggle("hidden", items.length <= state.visible && !unread);
   $("#more").disabled = loading;
   $("#more").textContent = items.length > state.visible ? "Show more entries ("+(items.length-state.visible)+" loaded)" : "Load more from providers";
-  $("#page-title").textContent=state.all?"All providers":state.provider==="premiumize"&&$("#filter").value.trim()?"Search Premiumize":PROVIDERS[state.provider].title;
   if(selectedProviders().includes("premiumize")){
     const groups=[...state.pmGroups.values()], pending=groups.filter(g=>g.loading).length, failed=groups.filter(g=>g.error);
     if(pending){
@@ -583,19 +605,18 @@ function itemCard(title, metaParts, actions, extra) {
   actions=actions.filter(Boolean);
   if(inDetails) return el("div",{class:"item"},el("div",{class:"item-name"},title||"(no name)"),el("div",{class:"meta"},metaParts),
     el("div",{class:"actions"},actions.filter(a=>!/^(show|hide) files$/i.test(a.textContent))),extra);
-  const status=metaParts.find(x=>x&&x.className&&x.className.includes("state"));
-  const meta=[el("span",{class:"source-tag"},it?it._label:"File")];
+  const meta=[];
   if(state.all&&it)meta.push(el("span",{},PROVIDERS[it._provider].title));
   meta.push(el("span",{},it&&it._bytes!=null?size(it._bytes):it&&it._filesLoading?"Calculating size…":"Size unavailable"));
   if(it&&Array.isArray(it.files))meta.push(el("span",{},it.files.length+" file"+(it.files.length===1?"":"s")));
-  if(it&&it._added)meta.push(el("span",{},new Date(it._added).toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"})));
+  if(it&&it._added)meta.push(el("span",{},formatLibraryDate(it._added)));
   const multiple=it&&(it._folder||Array.isArray(it.files)&&it.files.length>1||(it._source==="rd-torrents"&&(it.links||[]).length!==1)||it._source==="pm-transfers"&&it.folder_id);
   const allAction=actions.find(a=>/^Download all files$/i.test(a.textContent));
   const visibleActions=multiple?[el("button",{type:"button",class:"small",onclick:()=>openItemDetails(it),"data-focus-key":encodeURIComponent(it._key)+":files"},"View files"),...(allAction?[allAction]:[])]:actions.filter(a=>!/^(show|hide) files$|^As one ZIP$/i.test(a.textContent));
   const name=el("button",{type:"button",class:"title-button item-name",title:title,"data-focus-key":it?encodeURIComponent(it._key)+":title":"",onclick:()=>it&&openItemDetails(it)},el("span",{class:"title-viewport"},el("span",{},title||"(no name)")));
   for(const a of visibleActions)if(it&&!a.dataset.focusKey)a.dataset.focusKey=encodeURIComponent(it._key)+":"+encodeURIComponent(a.textContent);
-  return el("article",{class:"item"},el("div",{class:"item-head"},glyph(false,!!multiple||isArchive(title)),el("div",{class:"item-main"},name,el("div",{class:"meta"},meta))),
-    el("div",{class:"item-bottom"},status||el("span",{class:"state ready"},it&&it._folder?"In cloud":"Available"),el("div",{class:"actions"},visibleActions)));
+  return el("article",{class:"item library-card"},el("div",{class:"item-head"},glyph(false,!!multiple||isArchive(title)),el("div",{class:"item-main"},name,
+    el("div",{class:"library-card-details"},el("div",{class:"actions"},visibleActions),el("div",{class:"meta"},meta)))));
 }
 function detailKey(it){return it._source==="rd-torrents"?"rd:"+it.id:it._source==="pm-transfers"?"pm:"+it.id:it._kind+":"+it.id;}
 async function openItemDetails(it, retry=false) {
@@ -631,7 +652,7 @@ function renderItem(it) {
   return itemCard(it.name, [
     el("span", { class: "state " + st.cls }, st.text), el("span", {}, it._bytes==null?"Size unavailable":size(it._bytes)),
     el("span", {}, files.length + " file" + (files.length === 1 ? "" : "s")),
-    it.created_at ? el("span", {}, String(it.created_at).slice(0, 10)) : null,
+    it._added ? el("span", {}, formatLibraryDate(it._added)) : null,
   ], [
     files.length ? el("button", { class: "small", type: "button", onclick: () => { open ? state.open.delete(key) : state.open.add(key); renderList(); } },
       open ? "Hide files" : "Show files") : null,
@@ -698,7 +719,7 @@ function renderRdTorrent(t) {
   return itemCard(t.filename, [
     el("span", { class: "state " + (ready ? "ready" : bad ? "bad" : "busy") }, stText), el("span", {}, t._bytes==null?"Size unavailable":size(t._bytes)),
     el("span", {}, (t.links || []).length + " link" + ((t.links || []).length === 1 ? "" : "s")),
-    t.added ? el("span", {}, String(t.added).slice(0, 10)) : null,
+    t._added ? el("span", {}, formatLibraryDate(t._added)) : null,
   ], [
     el("button", { class: "small", type: "button", onclick: toggle }, open ? "Hide files" : "Show files"),
     el("button", { class: "small primary", type: "button", disabled: !ready || !(t.links || []).length, onclick: all },
@@ -710,7 +731,7 @@ function renderRdTorrent(t) {
 function renderRdHistory(d) {
   return itemCard(d.filename, [
     el("span", {}, d._bytes==null?"Size unavailable":size(d._bytes)), d.host ? el("span", {}, d.host) : null,
-    d.generated ? el("span", {}, String(d.generated).slice(0, 10)) : null,
+    d._added ? el("span", {}, formatLibraryDate(d._added)) : null,
   ], [
     el("button", { class: "small primary", type: "button", disabled: !d.link,
       onclick: () => queue([{ kind: "rd", url: d.link, name: d.filename || "", size: d.filesize || 0 }]) }, "Download"),
@@ -786,7 +807,7 @@ function renderPmCloud(it){
   return itemCard(it.name,[el("span",{class:"state "+(cached?.error?"bad":"ready")},cached?.error?"Could not load files":"Ready"),
     el("span",{},info&&info.totalSize!=null?size(info.totalSize):it._filesLoading?"Calculating size…":"Size unavailable"),
     info?el("span",{},files.length+" file"+(files.length===1?"":"s")):null,
-    it._added?el("span",{},new Date(it._added).toISOString().slice(0,10)):null],actions,
+    it._added?el("span",{},formatLibraryDate(it._added)):null],actions,
     state.inDetails?files.length?el("ul",{class:"files"},files.map(pmFileRow)):el("p",{class:"muted"},"This item has no files."):null);
 }
 

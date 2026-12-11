@@ -544,7 +544,7 @@ static void route_settings(http_req *r) {
         return;
     }
     dl_settings(folder, form_int(r->body, "unpack"), form_int(r->body, "delete"), form_int(r->body, "parallel"),
-                form_int(r->body, "connections"), form_int(r->body, "auto_remove_completed"));
+                form_int(r->body, "connections"), form_int(r->body, "auto_remove_completed"), form_int(r->body, "date_order"));
     send_settings(r->fd);
 }
 

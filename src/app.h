@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define APP_NAME "Debrid Manager" // shown in the page, the notifications and the home-screen tile
-#define APP_VERSION "1.6.0"
+#define APP_VERSION "1.7.0"
 #define APP_TITLE_ID "PPSA97630"
 #define APP_REPO "JohninNLD/debrid-manager-ps5" // GitHub repository whose releases the update check reads
 #define APP_PORT 8089
@@ -230,7 +230,7 @@ int dl_busy(void);
 int dl_cancel(int id);
 int dl_pause(int id);
 // -1 (or NULL) leaves a setting as it is.
-void dl_settings(const char *folder, int unpack, int delete_after, int parallel, int connections, int auto_remove);
+void dl_settings(const char *folder, int unpack, int delete_after, int parallel, int connections, int auto_remove, int date_order);
 void dl_maintenance(void); // safe, successful completion cleanup on the server tick (independent of the UI)
 int dl_retry(int id);
 int dl_remove(int id);

@@ -141,6 +141,8 @@ service's key only.
 
 The header has one search field: **This provider** by default, optionally **All providers**. Premiumize search filters the same download groups and their included filenames. It shows loading/incomplete coverage while item file lists are still being read. Real-Debrid/TorBox searches and sorting cover loaded pages, with explicit **Load more** for unread records. Sort by title, size or date in either direction; unknown metadata stays last. PS4 + PS5 matches either platform. FPKG narrows results by filename heuristics, PKG matches `.pkg` filenames, and PPSA matches PS5 title IDs.
 
+The library shows ready items. Library dates default to DD/MM/YY and can be changed to MM/DD/YY in Settings → Console.
+
 The dark-only Graphite + Amber UI uses two columns when there is room and one on narrow windows. Long titles reveal on focus/hover, with their full text in Details. Console IP and actual bound port appear in the footer and **Settings → Console**.
 
 *Show files* lists a torrent's, a transfer's or a folder's files. *Refresh* reloads.

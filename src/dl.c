@@ -82,6 +82,7 @@ static volatile int g_quit;
 static char g_folder[1024]; // where downloads go unless another folder is chosen
 static int g_unpack = 1, g_delete = 1; // unpack zip and rar after downloading; then remove them
 static int g_auto_remove; // successful future completions only; off for existing installations
+static int g_date_order; // 0 day/month/year, 1 month/day/year
 static int g_posting; // the unpack-and-move thread is working
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
@@ -201,8 +202,8 @@ static void save_settings_locked(void) {
     snprintf(path, sizeof path, "%s/settings.txt", plat_app_dir());
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "parallel=%d\nconnections=%d\nunpack=%d\ndelete=%d\nauto_remove_completed=%d\nfolder=%s\n", g_parallel,
-            g_connections, g_unpack, g_delete, g_auto_remove, g_folder);
+    fprintf(f, "parallel=%d\nconnections=%d\nunpack=%d\ndelete=%d\nauto_remove_completed=%d\ndate_order=%d\nfolder=%s\n", g_parallel,
+            g_connections, g_unpack, g_delete, g_auto_remove, g_date_order, g_folder);
     fclose(f);
 }
 
@@ -219,6 +220,7 @@ static void load_settings(void) {
         if (sscanf(line, "unpack=%d", &v) == 1) g_unpack = !!v;
         if (sscanf(line, "delete=%d", &v) == 1) g_delete = !!v;
         if (sscanf(line, "auto_remove_completed=%d", &v) == 1) g_auto_remove = !!v;
+        if (sscanf(line, "date_order=%d", &v) == 1 && (v == 0 || v == 1)) g_date_order = v;
         if (!strncmp(line, "folder=", 7)) {
             line[strcspn(line, "\r\n")] = 0;
             if (plat_path_allowed(line + 7)) snprintf(g_folder, sizeof g_folder, "%s", line + 7);
@@ -2652,7 +2654,7 @@ void dl_maintenance(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
-void dl_settings(const char *folder, int unpack, int delete_after, int parallel, int connections, int auto_remove) {
+void dl_settings(const char *folder, int unpack, int delete_after, int parallel, int connections, int auto_remove, int date_order) {
     pthread_mutex_lock(&g_lock);
     if (folder && folder[0] && plat_path_allowed(folder)) {
         snprintf(g_folder, sizeof g_folder, "%s", folder);
@@ -2662,6 +2664,7 @@ void dl_settings(const char *folder, int unpack, int delete_after, int parallel,
     if (delete_after >= 0) g_delete = !!delete_after;
     if (parallel >= 1 && parallel <= 3) g_parallel = parallel;
     if (connections >= 0 && connections <= MAX_CONNS) g_connections = connections;
+    if (date_order == 0 || date_order == 1) g_date_order = date_order;
     if (auto_remove >= 0) {
         g_auto_remove = !!auto_remove;
         if (!g_auto_remove)
@@ -2677,8 +2680,8 @@ void dl_settings_json(sbuf *o) {
     sb_puts(o, "{\"ok\":true,\"folder\":");
     sb_json_str(o, g_folder);
     long long left = space_left_locked(g_folder, NULL, 1);
-    sb_printf(o, ",\"free\":%lld,\"unpack\":%s,\"delete_archives\":%s,\"auto_remove_completed\":%s,\"parallel\":%d,\"connections\":%d}", left,
-              g_unpack ? "true" : "false", g_delete ? "true" : "false", g_auto_remove ? "true" : "false", g_parallel, g_connections);
+    sb_printf(o, ",\"free\":%lld,\"unpack\":%s,\"delete_archives\":%s,\"auto_remove_completed\":%s,\"parallel\":%d,\"connections\":%d,\"date_order\":%d}", left,
+              g_unpack ? "true" : "false", g_delete ? "true" : "false", g_auto_remove ? "true" : "false", g_parallel, g_connections, g_date_order);
     pthread_mutex_unlock(&g_lock);
 }
 
