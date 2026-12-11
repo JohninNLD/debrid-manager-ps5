@@ -800,6 +800,39 @@ check "USB sequential download finishes with reject_gaps + write delay" wait_job
 check "usb-seq.bin content" verify "$work/dl/usb/usb-seq.bin" $((32 * 1048576))
 check "USB sequential telemetry logged" bash -c "curl -s $base/api/log | grep -q 'usb=seq'"
 
+# Successful-completion cleanup is owned by the server, not an open web page.
+check "cleanup: off by default" bash -c "[[ \$(curl -s $base/api/settings | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[\"auto_remove_completed\"])') == False ]]"
+old_complete=$(get jobs | jq_ "[j['id'] for j in d['jobs'] if j['name']=='usb-seq.bin'][0]")
+post settings -d auto_remove_completed=1 > /dev/null
+check "cleanup: preference persisted" grep -q '^auto_remove_completed=1$' "$work/app/settings.txt"
+auto_id=$(post download -d kind=url --data-urlencode "url=http://127.0.0.1:$mport/files/1048576" --data-urlencode "folder=$work/dl/autoclean" -d name=keep-file.bin | jq_ 'd["id"]')
+check "cleanup: a successful file becomes complete" wait_job "$auto_id" done 20
+missing_id=$(fetch "$work/dl/autoclean-missing" old.part1.rar)
+check "cleanup: missing parts stay visible" wait_job "$missing_id" done 20
+locked_id=$(fetch "$work/dl/autoclean-locked" locked.zip)
+check "cleanup: password failure stays visible" wait_job "$locked_id" failed 20
+# A successful outer extraction with a locked inner archive is still unfinished postprocessing.
+python3 -I - "$here/tests/fixtures/locked.zip" "$work/served/nested-password.zip" <<'PYINNER'
+import sys,zipfile
+with zipfile.ZipFile(sys.argv[2],"w") as z: z.write(sys.argv[1],"inner.zip")
+PYINNER
+nested_id=$(fetch "$work/dl/autoclean-nested" nested-password.zip)
+check "cleanup: nested extraction warning is a retained failure" wait_job "$nested_id" failed 20
+check "cleanup: nested extraction warning is not complete" test "$(job_field "$nested_id" complete)" = False
+# Wait without a browser open; the production server tick is responsible for removal.
+for _ in $(seq 70); do
+    [[ $(job_field "$auto_id" state) == None ]] && break
+    sleep 0.5
+done
+check "cleanup: success removed while files are retained" bash -c "[[ \$(curl -s $base/api/jobs | python3 -I -c 'import json,sys; print(any(j[\"id\"]==$auto_id for j in json.load(sys.stdin)[\"jobs\"]))') == False ]] && test -s $work/dl/autoclean/keep-file.bin"
+check "cleanup: enabling does not sweep previous completions" test "$(job_field "$old_complete" state)" = done
+check "cleanup: missing set remains ineligible" test "$(job_field "$missing_id" waiting_parts)" = True
+check "cleanup: failed password remains" test "$(job_field "$locked_id" needpass)" = True
+check "cleanup: nested warning remains after the cleanup interval" test "$(job_field "$nested_id" state)" = failed
+post jobs/clear > /dev/null
+check "cleanup: clear completed preserves incomplete sets" test "$(job_field "$missing_id" state)" = done
+post settings -d auto_remove_completed=0 > /dev/null
+
 check "logout removes key" bash -c "curl -s -H 'X-Debrid-Manager: 1' -X POST $base/api/logout -d provider=torbox | grep -q ok && test ! -e $work/app/torbox-key.txt"
 check "list after logout refused" bash -c "curl -s '$base/api/list?kind=torrents' | grep -q 'not logged in'"
 check "key not in log" bash -c "! grep -rq test-key-0000 $work/app/log.txt $work/app.log"

@@ -258,6 +258,7 @@ int httpd_run(int listen_fd) {
     while (!g_stop) {
         int ready = s >= 0 ? wait_visitor(s, 500) : 0; // while there is no socket, this is just the loop's tick
         if (g_stop) break;
+        dl_maintenance();
 #ifndef __PROSPERO__
         const char *kill_file = getenv("DEBRID_TEST_KILL_SOCKET_FILE"); // tests: the system kills the socket
         if (s >= 0 && kill_file && !access(kill_file, F_OK)) {

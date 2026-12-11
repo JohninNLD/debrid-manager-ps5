@@ -4,3 +4,6 @@ debrid-data/
 torbox-data/
 __pycache__/
 .DS_Store
+
+# Local OAuth build configuration; may also contain credentials not used by this app.
+.env

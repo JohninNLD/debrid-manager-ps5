@@ -15,7 +15,7 @@
 #   HOST_ARCHIVE     libarchive prefix for the host build (same defaults)
 #   HOST_OPENSSL     OpenSSL prefix for the host build (same defaults)
 #   PREMIUMIZE_CLIENT_ID   this app's Premiumize OAuth client ID for its sign-in (else PREMIUMIZE_CLIENT_ID in
-#                    ../PS5VR/.env); only the client ID is used
+#                    .env or ../PS5VR/.env); only the client ID is used
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 deps=${PS5_DEPS:-$(cd -- "$here/.." && pwd)/deps}
@@ -31,15 +31,35 @@ out=$here/build
 version=$(sed -n 's/^#define APP_VERSION "\(.*\)"/\1/p' "$here/src/app.h")
 
 # Premiumize's sign-in needs this app's OAuth client ID (not the client secret, which is never used here):
-# PREMIUMIZE_CLIENT_ID in the environment, or else PREMIUMIZE_CLIENT_ID in ../PS5VR/.env. It is a build setting,
+# PREMIUMIZE_CLIENT_ID in the environment, or else the project .env or ../PS5VR/.env. It is a build setting,
 # not part of the repository. Without it Premiumize cannot be signed in to (the other services are not affected).
 pm_id=${PREMIUMIZE_CLIENT_ID:-${DEBRID_PM_CLIENT_ID:-}}
-if [[ -z $pm_id && -f $here/../PS5VR/.env ]]; then
-    pm_id=$(sed -n 's/^[[:space:]]*PREMIUMIZE_CLIENT_ID[[:space:]]*=[[:space:]]*//p' "$here/../PS5VR/.env" | head -n 1)
-    pm_id=$(printf '%s' "$pm_id" | tr -d -c 'A-Za-z0-9_-') # drop a quote, spaces or a CR around it
+if [[ -z $pm_id ]]; then
+    for pm_env in "$here/.env" "$here/../PS5VR/.env"; do
+        [[ -f $pm_env ]] || continue
+        # Parse one public setting as data. Never source .env or load its client secret into the build environment.
+        pm_id=$(python3 -I - "$pm_env" <<'PYCONFIG'
+from pathlib import Path
+import re, shlex, sys
+with Path(sys.argv[1]).open(encoding="utf-8-sig") as config:
+    for line in config:
+        match = re.match(r"^\s*(?:export\s+)?PREMIUMIZE_CLIENT_ID\s*=\s*(.*)$", line)
+        if not match:
+            continue
+        values = shlex.split(match.group(1), comments=True, posix=True)
+        if not values:
+            break
+        if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]+", values[0]):
+            raise SystemExit("invalid Premiumize client ID in build configuration")
+        print(values[0])
+        break
+PYCONFIG
+)
+        [[ -z $pm_id ]] || break
+    done
 fi
 pm_define=(-DPM_CLIENT_ID="\"$pm_id\"")
-[[ -n $pm_id ]] || echo "warning: no Premiumize client ID (PREMIUMIZE_CLIENT_ID or ../PS5VR/.env): Premiumize cannot be signed in to" >&2
+[[ -n $pm_id ]] || echo "warning: no Premiumize client ID (PREMIUMIZE_CLIENT_ID, .env or ../PS5VR/.env): Premiumize cannot be signed in to" >&2
 srcs=("$here"/src/*.c) # and src/rar.cpp, built with the C++ compiler
 warn=(-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-format-truncation -Wno-unknown-warning-option)
 

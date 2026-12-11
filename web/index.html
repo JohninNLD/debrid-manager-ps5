@@ -1,29 +1,17 @@
 <!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>Debrid Manager</title>
-<link rel="stylesheet" href="style.css">
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
-</head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Debrid Manager</title><link rel="stylesheet" href="style.css"><link rel="icon" href="favicon.svg" type="image/svg+xml"></head>
 <body>
 <header class="top">
-  <div class="brand"><img src="favicon.svg" alt="" width="26" height="26"><span>Debrid Manager <small>for PS5</small></span></div>
-  <div id="conn" class="pill">connecting...</div>
+  <button id="brand" class="brand" type="button" title="About Debrid Manager" aria-label="About Debrid Manager"><img src="favicon.svg" alt="" width="48" height="48"></button>
+  <nav id="providers" class="providers" aria-label="Services"><button type="button" data-provider="torbox">TorBox</button><button type="button" data-provider="realdebrid">Real-Debrid</button><button type="button" data-provider="premiumize">Premiumize</button></nav>
+  <form id="search-form" class="search" role="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><input id="filter" type="search" placeholder="Search TorBox" aria-label="Search library" autocomplete="off"><button id="search-scope" type="button" aria-pressed="false" title="Switch between this provider and all connected providers">This provider</button></form>
+  <button id="downloads-button" class="round" type="button" data-view="downloads" title="Downloads" aria-label="Downloads"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><span id="badge" class="badge hidden">0</span></button>
+  <button id="settings-button" class="round" type="button" data-view="settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3-.8 2.8-2.8.8-2 3.4 2 2-1 2.8 2 3.5 2.8-.2L11 21h4l1-2.8 2.8-.8 2-3.4-2-2 1-2.8-2-3.5-2.8.2L13 3Z"/><circle cx="12" cy="12" r="3"/></svg></button>
 </header>
-
+<div class="utility"><button id="storage-shortcut" class="storage-shortcut" type="button" title="Open storage settings"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14h18m-5 3h2"/></svg><span id="storage-label">Destination</span><b class="save-free">Checking space…</b><span class="accent">↗</span></button><div id="quick" class="chips" aria-label="Quick filters"><span class="quick-label muted small">Quick filters</span><button type="button" data-quick="ps4" aria-pressed="false">PS4</button><button type="button" data-quick="ps5" aria-pressed="false">PS5</button><button type="button" data-quick="fpkg" aria-pressed="false">FPKG</button></div></div>
 <main>
-  <div id="update" class="update hidden"></div>
-  <nav id="providers" class="providers" aria-label="Service">
-    <button type="button" data-provider="torbox">TorBox</button>
-    <button type="button" data-provider="realdebrid">Real-Debrid</button>
-    <button type="button" data-provider="premiumize">Premiumize</button>
-    <button type="button" data-view="downloads" class="apart">Downloads <span id="badge" class="badge hidden">0</span></button>
-    <button type="button" data-view="settings">Settings</button>
-  </nav>
-
+  <div id="offline" class="offline hidden" role="alert">Console offline. Showing the last received data; reconnecting…</div><div id="update" class="update hidden"></div>
+  <div class="view-head"><div><p id="eyebrow" class="eyebrow">YOUR LIBRARY</p><h1 id="page-title">TorBox</h1><p id="page-subtitle" class="muted"></p></div><div id="library-tools" class="toolbar"><label for="sort" class="small muted">Sort by</label><select id="sort"><option value="date-desc">Newest first</option><option value="date-asc">Oldest first</option><option value="title-asc">Title A–Z</option><option value="title-desc">Title Z–A</option><option value="size-desc">Size · largest</option><option value="size-asc">Size · smallest</option></select><button id="refresh" type="button" title="Reload from the services">↻ Refresh</button></div></div>
   <section id="login" class="card hidden">
     <h2 id="login-title">Sign in</h2>
     <p id="login-help"></p>
@@ -49,87 +37,27 @@
   </section>
 
   <section id="app" class="hidden">
-    <nav id="tabs" class="tabs"></nav>
-
-    <div class="savebar card">
-      <span class="muted">Save to</span> <code class="save-path"></code> <span class="save-free muted small"></span>
-      <button type="button" class="change-folder">Change</button>
-    </div>
-
-    <div class="toolbar">
-      <input id="filter" type="search" placeholder="Filter by name">
-      <button id="refresh" type="button" title="Reload from the service">Refresh</button>
-    </div>
-    <div id="quick" class="chips" aria-label="Quick filters">
-      <button type="button" data-quick="ps4" aria-pressed="false">PS4</button>
-      <button type="button" data-quick="ps5" aria-pressed="false">PS5</button>
-      <button type="button" data-quick="fpkg" aria-pressed="false">FPKG</button>
-    </div>
-    <p id="list-status" class="muted"></p>
-    <div id="items"></div>
-    <button id="more" type="button" class="hidden">Load more</button>
-
-    <footer class="foot">
-      <span id="account" class="muted small"></span>
-      <span class="grow"></span>
-      <button id="logout" type="button" class="link">Log out</button>
-    </footer>
+    <div id="list-errors" class="list-errors" role="status"></div>
+    <p id="list-status" class="muted small" aria-live="polite"></p><div id="items" class="item-grid"></div><button id="more" type="button" class="hidden">Load more</button>
+    <footer class="foot"><span id="account" class="muted small"></span><span class="grow"></span><button id="logout" type="button" class="link">Log out</button></footer>
   </section>
-
-  <section id="downloads-view" class="hidden">
-    <div class="savebar card">
-      <span class="muted">Save to</span> <code class="save-path"></code> <span class="save-free muted small"></span>
-      <button type="button" class="change-folder">Change</button>
-    </div>
-    <div class="card">
-      <form id="url-form" autocomplete="off">
-        <div class="row">
-          <input id="url" type="url" placeholder="Or download a link (https://...)" spellcheck="false">
-          <button type="submit">Add</button>
-        </div>
-        <label id="url-via-wrap" class="check hidden">Hoster links:
-          <select id="url-via">
-            <option value="url">download directly</option>
-            <option value="rd">unrestrict with Real-Debrid</option>
-            <option value="pm">download through Premiumize</option>
-          </select></label>
-      </form>
-      <div class="actions"><button id="clear" type="button">Clear finished</button></div>
-    </div>
-    <div id="jobs"></div>
-    <p id="jobs-empty" class="muted">No downloads yet. Pick a file in one of the services; a .pkg can also be installed straight on the PS5 (Stream Install).</p>
-  </section>
-
-  <section id="settings-view" class="hidden">
-    <div class="card">
-      <h2>Downloads</h2>
-      <div class="savebar">
-        <span class="muted">Save to</span> <code class="save-path"></code> <span class="save-free muted small"></span>
-        <button type="button" class="change-folder">Change</button>
-      </div>
-      <label class="check"><input id="unpack" type="checkbox"> Unpack zip and rar files after downloading</label>
-      <label class="check"><input id="delete-archives" type="checkbox"> Remove the archives once they are unpacked</label>
-      <div class="settings">
-        <label>Connections per file
-          <select id="connections">
-            <option value="0">Auto</option><option>1</option><option>2</option><option>4</option><option>6</option>
-            <option>8</option><option>12</option><option>16</option><option>24</option><option>32</option>
-          </select>
-        </label>
-        <label>Files at a time
-          <select id="parallel"><option>1</option><option>2</option><option>3</option></select>
-        </label>
-      </div>
-    </div>
-    <footer class="foot">
-      <button id="update-btn" type="button" class="link">Check for updates</button>
-      <button id="logs-btn" type="button" class="link">Logs</button>
-      <span class="grow"></span>
-      <button id="quit" type="button" class="link danger">Stop server</button>
-    </footer>
-  </section>
+  <section id="downloads-view" class="hidden"><div class="queue-tools"><p id="queue-summary" class="muted"></p><span class="grow"></span><button id="clear" type="button">Clear completed</button><button id="add-link" type="button" class="primary">＋ Add link</button></div><div id="jobs" class="item-grid"></div><p id="jobs-empty" class="muted empty">No downloads yet. Pick a file in a service, or add a link.</p></section>
+  <section id="settings-view" class="hidden"><div class="settings-layout"><nav id="settings-nav" class="settings-nav" aria-label="Settings sections"><button type="button" data-setting="downloads">Downloads</button><button type="button" data-setting="accounts">Accounts</button><button type="button" data-setting="console">Console</button><button type="button" data-setting="about">About</button></nav><div class="settings-content">
+    <section id="settings-downloads"><h2>Downloads</h2><p class="section-label">STORAGE</p><div id="storage-setting" class="setting" tabindex="-1"><div><h3 id="settings-drive">Download destination</h3><code class="save-path"></code><p class="save-free muted small"></p></div><button type="button" class="change-folder">Change folder</button></div>
+      <p class="section-label">AFTER DOWNLOADING</p>
+      <label class="setting toggle-row"><span><b>Automatically remove completed entries</b><small>30 seconds after downloading and unpacking succeed. Saved files stay on disk. Existing completions stay.</small></span><input id="auto-remove" type="checkbox" role="switch"></label>
+      <label class="setting toggle-row"><span><b>Unpack ZIP and RAR archives</b><small>Incomplete sets and password requests remain in Downloads.</small></span><input id="unpack" type="checkbox" role="switch"></label>
+      <label class="setting toggle-row"><span><b>Delete archives after successful unpacking</b><small>Only removes archives after their contents have been extracted.</small></span><input id="delete-archives" type="checkbox" role="switch"></label>
+      <p class="section-label">PERFORMANCE</p><div class="setting"><div><h3>Download limits</h3><p class="muted small">Apply to downloads that start next.</p></div><div class="settings"><label>Connections per file<select id="connections"><option value="0">Auto</option><option>1</option><option>2</option><option>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option></select></label><label>Files at a time<select id="parallel"><option>1</option><option>2</option><option>3</option></select></label></div></div><p id="settings-message" class="muted small" role="status">Preferences are saved on your console.</p>
+    </section>
+    <section id="settings-accounts" class="hidden"><h2>Connected accounts</h2><p class="muted">Each provider is connected independently.</p><div id="accounts-list"></div></section>
+    <section id="settings-console" class="hidden"><h2>Console</h2><div class="setting"><div><h3>Open from another device</h3><p id="share-address" class="accent"></p><p class="muted small">Use a device on the same network.</p></div></div><div class="setting"><div><h3>Server controls</h3><p class="muted small">Stopping the server interrupts active transfers.</p></div><button id="quit" type="button" class="danger">Stop server</button></div></section>
+    <section id="settings-about" class="hidden"><div class="about-brand"><img src="favicon.svg" width="112" height="112" alt="Debrid Manager convergence mark"><div><h2>Debrid Manager</h2><p class="muted">Three sources. One destination.</p><p id="app-version" class="muted small"></p></div></div><div class="setting"><div><h3>Updates</h3><p class="muted small">Check for a newer payload.</p></div><button id="update-btn" type="button">Check for updates</button></div><div class="setting"><div><h3>Diagnostics</h3><p class="muted small">Connection details and download events.</p></div><button id="logs-btn" type="button">View logs</button></div></section>
+  </div></div></section>
 </main>
-
+<footer class="app-foot"><span class="footer-brand">DEBRID MANAGER</span><span id="conn" class="pill">Connecting…</span><span id="console-address" class="muted small"></span><span id="version" class="muted small"></span></footer>
+<div id="details-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="details-title"><div class="modal-box"><div class="modal-head"><h2 id="details-title">Files</h2><button id="details-close" type="button">Close</button></div><div id="details-body"></div></div></div>
+<div id="url-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="url-title"><div class="modal-box"><div class="modal-head"><h2 id="url-title">Add a link</h2><button id="url-close" type="button">Close</button></div><p class="muted small">Download a direct link, or resolve a hoster link with a connected provider.</p><form id="url-form" autocomplete="off"><div class="row"><input id="url" type="url" placeholder="https://…" aria-label="Download link" spellcheck="false" required><button type="submit" class="primary">Add</button></div><label id="url-via-wrap" class="check hidden">Resolve with<select id="url-via"><option value="url">Direct download</option><option value="rd">Real-Debrid</option><option value="pm">Premiumize</option></select></label><p id="url-error" class="error" role="alert"></p></form></div></div>
 <div id="picker" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="picker-title">
   <div class="modal-box">
     <div class="modal-head"><h3 id="picker-title">Choose a folder</h3><button id="picker-close" class="link" type="button">Close</button></div>
@@ -173,8 +101,4 @@
   </div>
 </div>
 
-<div id="toast" class="toast hidden"></div>
-<script src="qrcodegen.js"></script>
-<script src="app.js"></script>
-</body>
-</html>
+<div id="toast" class="toast hidden" role="status"></div><script src="qrcodegen.js"></script><script src="library.js"></script><script src="app.js"></script></body></html>

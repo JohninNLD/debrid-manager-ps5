@@ -137,7 +137,7 @@ static int pm_call(const char *method, const char *pathq, const char *form, sbuf
         snprintf(err, errlen, "not logged in to Premiumize");
         return 401;
     }
-    char url[2048];
+    char url[4096];
     snprintf(url, sizeof url, "%s%s", g_base, pathq);
     int status = 0;
     for (int attempt = 0; attempt < 4; attempt++) {
@@ -190,10 +190,11 @@ int pm_check_key(const char *key, sbuf *user, char *err, size_t errlen) {
 
 // out gets {"ok":true,"id","name","parent_id","breadcrumbs":[{id,name}],"folders":[{id,name,created_at}],
 // "files":[{id,name,size,mime_type,created_at}]}. Download links are not in it: a download asks for its own.
-static int list_folder(const char *id, sbuf *out, char *err, size_t errlen) {
-    char pathq[512], eid[384] = "";
+static int list_folder(const char *id, int search, sbuf *out, char *err, size_t errlen) {
+    char pathq[2600], eid[2400] = "";
     url_encode(id, eid, sizeof eid);
-    snprintf(pathq, sizeof pathq, "/api/folder/list?includebreadcrumbs=true%s%s", id[0] ? "&id=" : "", id[0] ? eid : "");
+    if (search) snprintf(pathq, sizeof pathq, "/api/folder/search?q=%s", eid);
+    else snprintf(pathq, sizeof pathq, "/api/folder/list?includebreadcrumbs=true%s%s", id[0] ? "&id=" : "", id[0] ? eid : "");
     sbuf b;
     sb_init(&b);
     char code[64], v[256];
@@ -235,10 +236,13 @@ static int list_folder(const char *id, sbuf *out, char *err, size_t errlen) {
             field(c, "id", v, sizeof v), put_str(out, "id", v, 0);
             field(c, "name", v, sizeof v), put_str(out, "name", v, 1);
             if (pass) { // a file
-                sb_printf(out, ",\"size\":%lld", json_int(json_find(c, "size"), 0));
+                put_val(out, "size", c);
                 field(c, "mime_type", v, sizeof v), put_str(out, "mime_type", v, 1);
             }
-            sb_printf(out, ",\"created_at\":%lld}", json_int(json_find(c, "created_at"), 0));
+            put_val(out, "created_at", c);
+            put_val(out, "parent_id", c);
+            field(c, "path", v, sizeof v), put_str(out, "path", v, 1);
+            sb_puts(out, "}");
         }
         sb_puts(out, "]");
     }
@@ -286,8 +290,9 @@ int pm_list(const char *what, const char *id, sbuf *out, char *err, size_t errle
             snprintf(err, errlen, "bad folder id");
             return 400;
         }
-        return list_folder(id, out, err, errlen);
+        return list_folder(id, 0, out, err, errlen);
     }
+    if (!strcmp(what, "search")) return list_folder(id, 1, out, err, errlen);
     if (!strcmp(what, "transfers")) return list_transfers(out, err, errlen);
     snprintf(err, errlen, "unknown list");
     return 404;

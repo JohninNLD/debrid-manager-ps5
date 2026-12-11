@@ -139,9 +139,11 @@ static void route_logout(http_req *r) {
 }
 
 static void route_list(http_req *r) {
-    char kind[16], fresh[8], key[256], err[300] = "";
+    char kind[16], fresh[8], key[256], err[300] = "", offset[24] = "", limit[24] = "";
     form_get(r->query, "kind", kind, sizeof kind);
     form_get(r->query, "fresh", fresh, sizeof fresh);
+    form_get(r->query, "offset", offset, sizeof offset);
+    form_get(r->query, "limit", limit, sizeof limit);
     if (strcmp(kind, "torrents") && strcmp(kind, "webdl") && strcmp(kind, "usenet")) {
         json_err(r->fd, 400, "kind must be torrents, webdl or usenet");
         return;
@@ -151,7 +153,10 @@ static void route_list(http_req *r) {
         return;
     }
     char path[128];
-    snprintf(path, sizeof path, "%s/mylist?limit=1000%s", kind, fresh[0] == '1' ? "&bypass_cache=true" : "");
+    int start = atoi(offset), count = atoi(limit);
+    if (start < 0 || count < 0 || count > 1000) { json_err(r->fd, 400, "invalid list page"); return; }
+    snprintf(path, sizeof path, "%s/mylist?limit=%d&offset=%d%s", kind, count ? count : 1000, start,
+             fresh[0] == '1' ? "&bypass_cache=true" : "");
     sbuf b;
     sb_init(&b);
     int status = tb_get(path, key, &b, err, sizeof err);
@@ -208,6 +213,11 @@ static void route_pm(http_req *r, const char *what) {
         status = pm_list("folder", id, &b, err, sizeof err);
     } else if (!strcmp(what, "transfers")) {
         status = pm_list("transfers", "", &b, err, sizeof err);
+    } else if (!strcmp(what, "search")) {
+        char query[768] = "";
+        form_get(r->query, "q", query, sizeof query);
+        if (!query[0]) { sb_free(&b); json_err(r->fd, 400, "enter a search query"); return; }
+        status = pm_list("search", query, &b, err, sizeof err);
     } else if (!strcmp(what, "unlock")) { // what a hoster link would download: the page queues it file by file
         char *url = malloc(8192);
         if (!url) return;
@@ -534,7 +544,7 @@ static void route_settings(http_req *r) {
         return;
     }
     dl_settings(folder, form_int(r->body, "unpack"), form_int(r->body, "delete"), form_int(r->body, "parallel"),
-                form_int(r->body, "connections"));
+                form_int(r->body, "connections"), form_int(r->body, "auto_remove_completed"));
     send_settings(r->fd);
 }
 

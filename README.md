@@ -32,12 +32,12 @@ QR code, pick a file, and go play something else: a 200 GB download carries on i
 
 | | |
 |---|---|
-| ![Downloads](docs/tv-downloads.png) | ![Premiumize cloud](docs/tv-premiumize-cloud.png) |
+| ![Downloads](docs/ui/downloads.png) | ![Premiumize cloud](docs/ui/premiumize.png) |
 | The download queue on the TV | The Premiumize cloud on the TV |
-| ![Torrents](docs/tv-torrents.png) | ![Signing in on a phone](docs/phone-sign-in.png) |
-| TorBox torrents | Signing in on a phone |
+| ![Library](docs/ui/library.png) | ![Settings](docs/ui/settings.png) |
+| Unified TorBox library | Downloads and storage settings |
 
-The screenshots were taken on the PC build of the page; on the console it is the same page at
+The redesign screenshots use the host build and synthetic local provider data. They do not establish physical PS5 acceptance. The console serves the page at
 `http://<console-ip>:8089`.
 
 ## How it runs
@@ -76,8 +76,7 @@ opening it.
 
 ## Downloads, unpacking and disk space
 
-- **Downloads** and **Settings** have their own tabs beside the three services. The download folder is one setting,
-  saved on the console.
+- **Downloads** and **Settings** are round buttons at the right of the navigation rail. Choose the download folder in **Settings → Downloads**; the compact destination/available-space shortcut opens that setting.
 - **Quick filters**: the **PS4**, **PS5** and **FPKG** buttons narrow any list by release name, title ID
   (`CUSA…` / `PPSA…`) and file names.
 - **Unpacking** (on by default): a downloaded zip or rar is unpacked, along with archives inside it (up to three
@@ -132,22 +131,31 @@ service's key only.
 
 ### Browse and download
 
-- **TorBox**: *Torrents*, *Web* or *Usenet*, with names, sizes, status and the files inside each item.
-- **Real-Debrid**: *Torrents* (status, size, progress, files) and *History* (your earlier unrestricted downloads).
-- **Premiumize**: *Cloud* (your files and folders, one folder at a time) and *Transfers* (with the files inside).
+- **TorBox** merges torrents, web downloads and usenet in one library.
+- **Real-Debrid** merges torrents and earlier unrestricted download history.
+- **Premiumize** shows individual cloud files, folders and unresolved transfers using the same entries. Each cloud object is a download item, like a TorBox item: **View files**, **Download all files**, a file count and an overall size. Internal paths are preserved without folder navigation. Totals are calculated from cached file metadata; completed transfers are reconciled by cloud/file IDs.
+
+The header has one search field: **This provider** by default, optionally **All providers**. Premiumize search filters the same download groups and their included filenames. It shows loading/incomplete coverage while item file lists are still being read. Real-Debrid/TorBox searches and sorting cover loaded pages, with explicit **Load more** for unread records. Sort by title, size or date in either direction; unknown metadata stays last. PS4 + PS5 matches either platform, while FPKG narrows results by filename heuristics.
+
+The dark-only Graphite + Amber UI uses two columns when there is room and one on narrow windows. Long titles reveal on focus/hover, with their full text in Details. Console IP and actual bound port appear in the footer and **Settings → Console**.
 
 *Show files* lists a torrent's, a transfer's or a folder's files. *Refresh* reloads.
 
-1. *Save to* shows the download folder (default `/data/debrid-downloads`) and the space free there. *Change* picks or
-   creates another (`/data/...` and USB or extended drives `/mnt/usbN`, `/mnt/extN`); it is saved on the console.
+1. **Settings → Downloads → Storage** chooses the download folder (default `/data/debrid-downloads`) or creates one under `/data/...`, `/mnt/usbN` or `/mnt/extN`. The small destination shortcut shows space **available for new downloads**, after reservations and safety headroom, rather than raw disk free space. Existing running downloads keep their destination; blocked downloads retain their recovery action.
 2. *Download* one file, *Download all files* (into `<folder>/<item name>/...`), or *As one ZIP*.
 3. *Downloads* shows the queue: progress, speed, time left and the connections in use, with *Pause*, *Resume*,
    *Cancel* and *Retry*. *Connections per file* (*Auto*, or 1 to 32) and *Files at a time*, on the *Settings* tab, apply to downloads that
    start from then on.
 4. Close the page whenever you like. The downloads carry on.
 
-The link box on the *Downloads* tab downloads any direct `http(s)://` URL, or a hoster link through Real-Debrid ("unrestrict with
+The **Add link** dialog in *Downloads* downloads any direct `http(s)://` URL, or a hoster link through Real-Debrid ("unrestrict with
 Real-Debrid") or Premiumize ("download through Premiumize").
+
+### Completed entries
+
+**Automatically remove completed entries**, in Settings → Downloads, is off by default. When enabled, future successful downloads leave the list after 30 seconds, even with the page closed; saved files remain. Existing completions stay until manually cleared. Archive parts remain through waiting, missing parts, password/space failures and unpacking; only a successful full set becomes eligible. Disabling the preference cancels pending automatic removal.
+
+**Clear completed** removes successful entries only. Failed, paused, cancelled and incomplete tasks remain for review or manual removal. Stream Install delivery is inferred from transfer activity and is not authoritative proof of installation success, so these entries remain until manually removed; check the PS5 download list for final status.
 
 ## Services in detail
 
@@ -178,8 +186,9 @@ Real-Debrid") or Premiumize ("download through Premiumize").
 - The sign-in is Premiumize's device code flow. It uses this app's Premiumize OAuth client ID, a build setting (see
   *Build*); the client secret is not used. Premiumize documents no way to renew the token, so when it is refused the
   error says to sign in again.
-- *Cloud* shows one folder at a time, with the way there as buttons on top. *Download* fetches a file into the
-  folder you chose; *Download all files* fetches every file of the folder shown into `<folder>/<folder name>/...`.
+- Each cloud object is one download item. *View files* uses the same file panel as TorBox, with the total size,
+  individual downloads and *Download all files*. Internal paths are kept inside `<destination>/<item name>/...`;
+  there is no cloud folder browser or Cloud button.
 - *Transfers* lists your transfers with their state. A finished transfer that is one file can be downloaded (or
   installed, for a `.pkg`); one that made a folder has *Show files* and *Download all files*.
 - A file's download link is asked for when its download starts, so links are never kept in the queue. A hoster
@@ -256,8 +265,8 @@ The PS5 toolchains are used in place, not copied into this repository. By defaul
   that has libcurl works too: set `PS5_PAYLOAD_SDK` to its folder.
 - python3, clang/gcc with C++, and for the host build libcurl (`HOST_CURL`) and libarchive (`HOST_ARCHIVE`).
 - **Premiumize's sign-in needs this app's Premiumize OAuth client ID**: `PREMIUMIZE_CLIENT_ID` in the environment,
-  or else `PREMIUMIZE_CLIENT_ID` in `../PS5VR/.env`. Only the client ID is read and compiled in, never the client
-  secret, and it is not part of this repository. Without it the build warns and Premiumize cannot be signed in to;
+  or else `PREMIUMIZE_CLIENT_ID` in the project `.env` (with `../PS5VR/.env` as a legacy fallback). Only the public client ID is parsed and compiled in; the file is never sourced. Never commit `.env`; any client
+  secret in that file is ignored and is not included in the payload. Without it the build warns and Premiumize cannot be signed in to;
   TorBox and Real-Debrid are not affected.
 
 ```sh
