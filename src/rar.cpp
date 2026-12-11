@@ -3,9 +3,12 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <climits>
 
 #define _UNIX
 #include "../third_party/unrar/dll.hpp"
+
+extern "C" int sanitize_relpath(const char *in, char *out, size_t len);
 
 namespace {
 
@@ -99,6 +102,41 @@ int explain(const session &s, int code, bool encrypted, char *err, size_t errlen
 }
 
 } // namespace
+
+extern "C" long long rar_unpacked_size(const char *first, const char *password) {
+    session s = {password, nullptr, false, false, false};
+    static thread_local wchar_t name_w[2048];
+    to_wide(first, name_w, sizeof name_w / sizeof *name_w);
+    RAROpenArchiveDataEx open = {};
+    open.ArcNameW = name_w;
+    open.OpenMode = RAR_OM_LIST;
+    open.Callback = on_event;
+    open.UserData = reinterpret_cast<LPARAM>(&s);
+    HANDLE h = RAROpenArchiveEx(&open);
+    if (!h || open.OpenResult) {
+        if (h) RARCloseArchive(h);
+        return -1;
+    }
+    long long total = 0;
+    static thread_local RARHeaderDataEx hd;
+    std::memset(&hd, 0, sizeof hd);
+    int code;
+    while ((code = RARReadHeaderEx(h, &hd)) == 0) {
+        char name[4096], clean[1024];
+        to_utf8(hd.FileNameW, name, sizeof name);
+        unsigned long long size = (static_cast<unsigned long long>(hd.UnpSizeHigh) << 32) | hd.UnpSize;
+        if (!(hd.Flags & RHDF_DIRECTORY) && !hd.RedirType &&
+            !sanitize_relpath(name, clean, sizeof clean) && clean[0]) {
+            if (size > static_cast<unsigned long long>(LLONG_MAX - total)) { code = -1; break; }
+            total += static_cast<long long>(size);
+        }
+        code = RARProcessFileW(h, RAR_SKIP, nullptr, nullptr);
+        if (code) break;
+        std::memset(&hd, 0, sizeof hd);
+    }
+    RARCloseArchive(h);
+    return code == ERAR_END_ARCHIVE && !s.missing_volume ? total : -1;
+}
 
 extern "C" int rar_read(const char *first, const char *password, const rar_sink *sink, char *err, size_t errlen) {
     session s = {password, sink, false, false, false};

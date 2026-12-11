@@ -37,6 +37,10 @@ def main():
         with open(path, "rb") as f:
             parts.append(c_array(f"asset_{i}", f.read()))
         entries.append(f'    {{"{name}", "{TYPES[ext]}", asset_{i}, sizeof asset_{i} - 1}},')
+    notes = os.path.join(os.path.dirname(web), "release-notes.txt")
+    with open(notes, "rb") as f:
+        parts.append(c_array("release_notes", f.read()))
+    entries.append('    {"release-notes.txt", "text/plain; charset=utf-8", release_notes, sizeof release_notes - 1},')
     parts.append("static const asset assets[] = {")
     parts.extend(entries)
     parts.append("};")

@@ -3,6 +3,7 @@
 #include "app.h"
 
 #include <pthread.h>
+#include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,4 +91,94 @@ void update_json(sbuf *out, int fresh) {
     sb_json_str(out, g_err);
     sb_printf(out, ",\"checked_ago_s\":%lld}", g_checked_ms ? (long long)((plat_now_ms() - g_checked_ms) / 1000) : -1);
     pthread_mutex_unlock(&g_lock);
+}
+
+/* Payload manager API, following Haul's self-update flow. The manager validates the catalog checksum. */
+static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static size_t manager_write(char *data, size_t size, size_t count, void *arg) {
+    size_t n = size * count;
+    return sb_add(arg, data, n) ? 0 : n;
+}
+
+static int manager_call(const char *method, const char *path, sbuf *reply, char *err, size_t errlen) {
+    int port = 8084;
+#ifndef __PROSPERO__
+    const char *override = getenv("DEBRID_MANAGER_PORT");
+    if (override && atoi(override) > 0 && atoi(override) < 65536) port = atoi(override);
+#endif
+    char url[512];
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/api/v1/%s", port, path);
+    CURL *c = curl_easy_init();
+    if (!c) { snprintf(err, errlen, "could not contact the payload manager"); return -1; }
+    sb_free(reply); sb_init(reply);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "X-PLDMGR-Request: 1");
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, manager_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, reply);
+    if (!strcmp(method, "POST")) { curl_easy_setopt(c, CURLOPT_POST, 1L); curl_easy_setopt(c, CURLOPT_POSTFIELDS, ""); }
+    CURLcode rc = curl_easy_perform(c);
+    long status = 0; curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers); curl_easy_cleanup(c);
+    if (rc != CURLE_OK || !reply->data) { snprintf(err, errlen, "the payload manager isn't answering"); return -1; }
+    if (status != 200 || json_bool(json_find(reply->data, "ok")) != 1) {
+        char message[180] = "";
+        json_string(json_find(reply->data, "message"), message, sizeof message);
+        snprintf(err, errlen, "payload manager: %s", message[0] ? message : "request failed");
+        return -1;
+    }
+    return 0;
+}
+
+static void *launch_update(void *arg) {
+    char *slot = arg, encoded[400], path[450], err[256] = "";
+    sbuf reply; sb_init(&reply);
+    plat_sleep_ms(1000);
+    if (dl_busy() || stream_busy()) plat_log("update: launch cancelled because a download or install started");
+    else {
+        url_encode(slot, encoded, sizeof encoded);
+        snprintf(path, sizeof path, "launch?slot=%s", encoded);
+        if (manager_call("POST", path, &reply, err, sizeof err)) plat_log("update: launch failed: %s", err);
+    }
+    sb_free(&reply); free(slot);
+    return NULL;
+}
+
+int update_install(char *version, size_t version_len, char *err, size_t errlen) {
+    if (pthread_mutex_trylock(&g_install_lock)) { snprintf(err, errlen, "an update is already in progress"); return -1; }
+    sbuf reply; sb_init(&reply);
+    int rc = -1;
+    char slot[128] = "", encoded[400], path[450];
+    if (dl_busy() || stream_busy()) { snprintf(err, errlen, "wait for downloads and installs to finish before updating"); goto done; }
+    if (manager_call("GET", "info", &reply, err, errlen)) goto done;
+    if (json_int(json_find(reply.data, "api"), 0) < 1 || json_bool(json_find(reply.data, "enabled")) != 1) {
+        snprintf(err, errlen, "enable the payload manager API and use version 1 or newer"); goto done;
+    }
+    if (manager_call("GET", "status?id=debrid-manager&refresh=1", &reply, err, errlen)) goto done;
+    const char *items = json_find(reply.data, "slots");
+    for (const char *it = json_array_first(items); it; it = json_array_next(it)) {
+        if (json_bool(json_find(it, "updatable")) != 1) continue;
+        if (json_bool(json_find(it, "stale")) == 1) { snprintf(err, errlen, "the payload manager catalog is stale; try again later"); goto done; }
+        json_string(json_find(it, "slot"), slot, sizeof slot);
+        break;
+    }
+    if (!slot[0]) { snprintf(err, errlen, "install Debrid Manager from its payload manager source first"); goto done; }
+    url_encode(slot, encoded, sizeof encoded);
+    snprintf(path, sizeof path, "update?slot=%s", encoded);
+    if (manager_call("POST", path, &reply, err, errlen)) goto done;
+    if (json_string(json_find(reply.data, "slot"), slot, sizeof slot) ||
+        json_string(json_find(reply.data, "version"), version, version_len) || version_cmp(version, APP_VERSION) <= 0) {
+        snprintf(err, errlen, "the payload manager hasn't seen the new version yet; try again later"); goto done;
+    }
+    char *arg = strdup(slot);
+    if (!arg || plat_start_thread(launch_update, arg)) { free(arg); snprintf(err, errlen, "could not start the new version"); goto done; }
+    rc = 0;
+done:
+    sb_free(&reply); pthread_mutex_unlock(&g_install_lock); return rc;
 }

@@ -21,6 +21,8 @@ enum { RARR_OK, RARR_PASSWORD, RARR_FAILED, RARR_STOPPED, RARR_MISSING }; // MIS
 // first: the set's first volume (the others are found beside it). password may be NULL.
 // RARR_PASSWORD: one is needed, or this one is wrong. RARR_STOPPED: a sink call asked to stop.
 int rar_read(const char *first, const char *password, const rar_sink *sink, char *err, size_t errlen);
+// Sum extractable file sizes from the headers, or -1 if they cannot be read.
+long long rar_unpacked_size(const char *first, const char *password);
 
 #ifdef __cplusplus
 }

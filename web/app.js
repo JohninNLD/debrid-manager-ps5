@@ -29,7 +29,7 @@ const state = {
   quick: new Set(), // the quick filters that are on
   settings: null, free: -1, asked: null, // asked: failed jobs the user has been prompted about
   updateChecked: false, all: false, sort: loadPref("sort", "date-desc"), visible: 48, settingsSection: "downloads",
-  detailsItem: null, rendering: null, inDetails: false, searchTimer: 0, jobNodes: new Map(), storageAt: 0,
+  detailsItem: null, rendering: null, inDetails: false, searchTimer: 0, jobNodes: new Map(), storageAt: 0, queueFilter: "all",
 };
 
 function el(tag, props, ...children) {
@@ -92,11 +92,13 @@ const QUICK = {
   ps4: /(^|[^a-z0-9])(ps4|cusa\d{5})/i,
   ps5: /(^|[^a-z0-9])(ps5|ppsa\d{5})/i,
   fpkg: /fpkg|\.(pkg|ffpkg)([^a-z0-9]|$)/i,
+  pkg: /\.pkg([^a-z0-9]|$)/i,
+  ppsa: /(^|[^a-z0-9])ppsa\d{5}(?!\d)/i,
 };
 // text: an item's name and its files' names. PS4 and PS5 together mean either; FPKG narrows what is left.
 function matchesQuick(text, on) {
   const platforms = ["ps4", "ps5"].filter((k) => on.has(k));
-  return (!platforms.length || platforms.some((k) => QUICK[k].test(text))) && (!on.has("fpkg") || QUICK.fpkg.test(text));
+  return (!platforms.length || platforms.some((k) => QUICK[k].test(text))) && ["fpkg", "pkg", "ppsa"].every(k => !on.has(k) || QUICK[k].test(text));
 }
 const textOf = (it) => [it.name, it.filename, ...(Array.isArray(it.files) ? it.files.map((f) => f.name || f.path) : [])]
   .filter(Boolean).join("\n");
@@ -192,6 +194,7 @@ async function loadStatus() {
   loadSettings();
   pollSignin(state.provider);
   pollJobs();
+  showWhatsNew(state.status.version);
   if (!state.updateChecked) { state.updateChecked = true; checkUpdate(false); }
 }
 
@@ -201,14 +204,51 @@ async function checkUpdate(manual) {
   try { r = await api("update" + (manual ? "?fresh=1" : "")); } catch (e) { if (manual) toast("Update check failed: " + e.message); return; }
   const box = $("#update");
   if (r.newer) {
-    box.replaceChildren(el("span", {}, "Update available: " + r.latest + " (you have " + r.current + ")."),
-      r.url ? el("a", { href: r.url, target: "_blank", rel: "noopener" }, "Release notes and download") : null,
-      el("span", { class: "muted small" }, "Send the new debrid-manager.elf to the console. It replaces the running server and downloads resume."));
+    box.replaceChildren(el("button", { class: "primary", onclick: installUpdate }, "Update available: " + r.latest));
     box.classList.remove("hidden");
   } else box.classList.add("hidden");
   if (manual) toast(r.newer ? "Update available: " + r.latest : r.error ? "Update check: " + r.error : "Up to date (" + r.current + ")");
 }
 $("#update-btn").addEventListener("click", () => checkUpdate(true));
+
+async function installUpdate(ev) {
+  const button = ev.currentTarget; button.disabled = true;
+  try {
+    const result = await api("update", {});
+    button.textContent = "Starting " + result.version + "…";
+    for (let i = 0; i < 30; i++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      try {
+        const status = await api("status");
+        if (status.version.replace(/^v/i, "") === result.version.replace(/^v/i, "")) { location.reload(); return; }
+      } catch (e) { /* the server is restarting */ }
+    }
+    toast("Start the updated version from the payload manager.");
+  } catch (e) { toast("Update failed: " + e.message); }
+  button.disabled = false;
+}
+
+let whatsNewChecked = false;
+async function showWhatsNew(version, manual = false) {
+  if (!version || (!manual && (whatsNewChecked || version.includes("-")))) return;
+  whatsNewChecked = true;
+  if (!manual && loadPref("debrid.seen", "") === version) return;
+  try {
+    const response = await fetch("/release-notes.txt");
+    if (!response.ok) return;
+    const notes = await response.text();
+    const body = notes.slice(notes.indexOf("\n") + 1).trim();
+    if (!body) return;
+    $("#whats-new-title").textContent = "What's new in Debrid Manager " + version;
+    $("#whats-new-body").textContent = body;
+    showModal("#whats-new");
+    $("#whats-new-close").focus();
+  } catch (e) { /* notes are optional on older builds */ }
+}
+$("#whats-new-close").addEventListener("click", () => {
+  hideModal("#whats-new");
+});
+$("#whats-new-btn").addEventListener("click", () => { if (state.status) showWhatsNew(state.status.version, true); });
 
 function accountText(id) {
   const p = state.status.providers[id], u = p.user;
@@ -773,12 +813,12 @@ async function queueViaPremiumize(u) {
 const BUSY = ["queued", "starting", "downloading", "unpacking", "moving"];
 
 function updateBadge() {
-  const active = state.jobs.filter((j) => BUSY.includes(j.state)).length +
+  const active = state.jobs.filter((j) => ["starting", "downloading", "unpacking", "moving"].includes(j.state)).length +
     state.installs.filter((s) => ["starting", "installing"].includes(s.install)).length;
   const badge = $("#badge");
   if (badge) { badge.textContent = active; badge.classList.toggle("hidden", !active); }
   $("#downloads-button").setAttribute("aria-label", "Downloads, " + active + " active");
-  return active;
+  return active + state.jobs.filter((j) => j.state === "queued").length;
 }
 
 // ---------- downloads ----------
@@ -852,7 +892,7 @@ function jobModel(j, install) {
   const running=install?raw==="installing":raw==="downloading";
   const left=running&&speed>0&&total>done?duration((total-done)/speed)+" left":"";
   return {key:(install?"install:":"job:")+j.id, raw, install, label, name:j.name, pct,
-    metrics:(total>0?size(done)+" / "+size(total):done>0?size(done):post?"Starting…":"Size unavailable")+(post?" · "+Math.floor(pct)+"%":""),
+    metrics:(total>0?size(done)+" / "+size(total):done>0?size(done):post?"Starting…":"Size unavailable")+(post&&total>0?" · "+Math.floor(pct)+"%":""),
     pace:install?"Stream Install"+(left?" · "+left:""):running&&speed>0?size(speed)+"/s"+(left?" · "+left:""):"",
     note:install?(j.error|| (raw==="installed"?"Package sent. Check the PS5 download list to confirm installation.":"The PS5 installer sets the pace.")):(j.err||j.note||""),
     color:(!install&&j.complete)?"ready":/failed|stopped/.test(raw)||j.needpass||j.nospace?"bad":"busy"};
@@ -892,8 +932,13 @@ function jobButtons(j,install) {
   }
   return buttons;
 }
+function matchesQueueFilter(j, install, filter) {
+  if (filter === "active") return install ? ["starting", "installing"].includes(j.install) : BUSY.includes(j.state);
+  if (filter === "attention") return install ? j.install === "failed" : j.state === "failed";
+  return true;
+}
 function renderJobs() {
-  const list=state.installs.map(j=>({j,install:true})).concat(state.jobs.slice().reverse().map(j=>({j,install:false}))).filter(({j})=>wanted(Library.normalize("local","local",[{...j,size:j.total}])[0]));
+  const list=Library.orderDownloads(state.jobs,state.installs).filter(({j,install})=>matchesQueueFilter(j,install,state.queueFilter)&&wanted(Library.normalize("local","local",[{...j,size:j.total}])[0]));
   const host=$("#jobs"), keep=new Set();
   list.forEach(({j,install},index)=>{
     const m=jobModel(j,install), signature=JSON.stringify([m.raw,j.needpass,j.nospace,j.waiting_parts,j.complete,j.name]);
@@ -909,19 +954,38 @@ function renderJobs() {
       cached={node,signature};state.jobNodes.set(m.key,cached);
     }
     node.querySelector(".job-state").textContent=m.label;
+    node.querySelector(".bar").classList.toggle("indet",!install&&["unpacking","moving"].includes(j.state)&&!(j.x_total>0));
     node.querySelector(".job-progress").style.width=m.pct+"%";
     node.querySelector(".job-amount").textContent=m.metrics;
     node.querySelector(".job-pace").textContent=m.pace;
     node.querySelector(".job-note").textContent=m.note;
-    keep.add(m.key);if(host.children[index]!==node)host.insertBefore(node,host.children[index]||null);
+    keep.add(m.key);
+    if(host.children[index]!==node){
+      const focused=node.contains(document.activeElement)?document.activeElement:null;
+      host.insertBefore(node,host.children[index]||null);
+      if(focused&&document.activeElement!==focused)focused.focus();
+    }
   });
   for(const [key,cached] of state.jobNodes)if(!keep.has(key)){cached.node.remove();state.jobNodes.delete(key);}
   $("#jobs-empty").classList.toggle("hidden",list.length>0);
-  $("#jobs-empty").textContent=state.jobs.length+state.installs.length?"No downloads match the current search and quick filters.":"No downloads yet. Pick a file in a service, or add a link.";
+  $("#jobs-empty").textContent=state.jobs.length+state.installs.length?"No downloads match the current filters or search.":"No downloads yet. Pick a file in a service, or add a link.";
   const speed=state.jobs.filter(j=>j.state==="downloading").reduce((n,j)=>n+(j.speed||0),0);
-  const attention=state.jobs.filter(j=>j.state==="failed"||j.waiting_parts).length;
-  $("#queue-summary").textContent=(speed?size(speed)+"/s · ":"")+updateBadge()+" active"+(attention?" · "+attention+" need attention":"");
+  const attention=state.jobs.filter(j=>j.state==="failed").length+state.installs.filter(s=>s.install==="failed").length;
+  const running=state.jobs.filter(j=>["starting","downloading","unpacking","moving"].includes(j.state)).length+state.installs.filter(s=>["starting","installing"].includes(s.install)).length;
+  const queued=state.jobs.filter(j=>j.state==="queued").length;
+  $("#queue-speed").textContent=speed?size(speed)+"/s":"";
+  $("#queue-active").textContent=running+" active · "+queued+" queued";
+  $("#queue-attention").textContent=attention+" need attention";
+  for(const filter of ["active","attention"]){
+    const button=$("#queue-"+filter),selected=state.queueFilter===filter;
+    button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
+  }
 }
+
+for(const filter of ["active","attention"])$("#queue-"+filter).addEventListener("click",()=>{
+  state.queueFilter=state.queueFilter===filter?"all":filter;
+  renderJobs();
+});
 
 $("#clear").addEventListener("click", () => jobAction("clear", 0));
 async function loadLogs() {
@@ -1024,6 +1088,7 @@ function showModal(selector) {
 }
 function hideModal(selector) {
   const box=$(selector);if(box.classList.contains("hidden")&&modalStack.indexOf(selector)<0)return;
+  if(selector==="#whats-new"&&state.status)savePref("debrid.seen",state.status.version);
   box.classList.add("hidden");box.inert=false;box.removeAttribute("aria-hidden");
   const at=modalStack.indexOf(selector);if(at>=0)modalStack.splice(at,1);modalLayers();
   if(selector==="#details-modal"&&state.detailsItem){state.open.delete(detailKey(state.detailsItem));state.detailsItem=null;}

@@ -77,7 +77,7 @@ opening it.
 ## Downloads, unpacking and disk space
 
 - **Downloads** and **Settings** are round buttons at the right of the navigation rail. Choose the download folder in **Settings → Downloads**; the compact destination/available-space shortcut opens that setting.
-- **Quick filters**: the **PS4**, **PS5** and **FPKG** buttons narrow any list by release name, title ID
+- **Quick filters**: the **PS4**, **PS5**, **FPKG**, **PKG** and **PPSA** buttons narrow any list by release name, title ID
   (`CUSA…` / `PPSA…`) and file names.
 - **Unpacking** (on by default): a downloaded zip or rar is unpacked, along with archives inside it (up to three
   levels further down), and the archives are removed once everything came out. Split RAR sets are unpacked when all
@@ -103,6 +103,10 @@ network can open the same address.
 **Updating:** send the new `debrid-manager.elf`. It replaces the running server and the downloads continue. The page
 tells you when a newer release is out (*Check for updates* at the bottom; the console asks GitHub for the latest
 release of this repository at most every 6 hours, and nothing about you or your accounts is sent).
+
+When a newer release is available, the update button asks the local payload manager to refresh the Debrid Manager source, install the new payload and start it. The payload manager API must be enabled and this copy must have been installed from that source. Active downloads and installs must finish first. After updating, the application shows the bundled release notes once per browser.
+
+For a release, update `release-notes.txt` following `AGENTS.md`, build the payload, and create its catalog with `python3 tools/payload_catalog.py vX.Y.Z build/debrid-manager.elf > build/payloads.json`. Publish `debrid-manager.elf` and `payloads.json` as release assets, using the notes file for the annotated tag. Add `https://github.com/JohninNLD/debrid-manager-ps5/releases/latest/download/payloads.json` as a source in the payload manager.
 
 **Coming from "TorBox for PS5" (versions up to 1.2.0):** the app is called Debrid Manager from 1.3.0. Stop the old
 server first (*Stop server* on its page) and delete its home-screen tile if you installed one. On its first start the
@@ -135,7 +139,7 @@ service's key only.
 - **Real-Debrid** merges torrents and earlier unrestricted download history.
 - **Premiumize** shows individual cloud files, folders and unresolved transfers using the same entries. Each cloud object is a download item, like a TorBox item: **View files**, **Download all files**, a file count and an overall size. Internal paths are preserved without folder navigation. Totals are calculated from cached file metadata; completed transfers are reconciled by cloud/file IDs.
 
-The header has one search field: **This provider** by default, optionally **All providers**. Premiumize search filters the same download groups and their included filenames. It shows loading/incomplete coverage while item file lists are still being read. Real-Debrid/TorBox searches and sorting cover loaded pages, with explicit **Load more** for unread records. Sort by title, size or date in either direction; unknown metadata stays last. PS4 + PS5 matches either platform, while FPKG narrows results by filename heuristics.
+The header has one search field: **This provider** by default, optionally **All providers**. Premiumize search filters the same download groups and their included filenames. It shows loading/incomplete coverage while item file lists are still being read. Real-Debrid/TorBox searches and sorting cover loaded pages, with explicit **Load more** for unread records. Sort by title, size or date in either direction; unknown metadata stays last. PS4 + PS5 matches either platform. FPKG narrows results by filename heuristics, PKG matches `.pkg` filenames, and PPSA matches PS5 title IDs.
 
 The dark-only Graphite + Amber UI uses two columns when there is room and one on narrow windows. Long titles reveal on focus/hover, with their full text in Details. Console IP and actual bound port appear in the footer and **Settings → Console**.
 
@@ -154,6 +158,8 @@ Real-Debrid") or Premiumize ("download through Premiumize").
 ### Completed entries
 
 **Automatically remove completed entries**, in Settings → Downloads, is off by default. When enabled, future successful downloads leave the list after 30 seconds, even with the page closed; saved files remain. Existing completions stay until manually cleared. Archive parts remain through waiting, missing parts, password/space failures and unpacking; only a successful full set becomes eligible. Disabling the preference cancels pending automatic removal.
+
+The active and queued count filters the list to work in progress. The need-attention count filters it to failed downloads and installs. Press the selected count again to show all entries. Search and quick filters still apply.
 
 **Clear completed** removes successful entries only. Failed, paused, cancelled and incomplete tasks remain for review or manual removal. Stream Install delivery is inferred from transfer activity and is not authoritative proof of installation success, so these entries remain until manually removed; check the PS5 download list for final status.
 

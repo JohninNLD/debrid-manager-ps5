@@ -97,7 +97,11 @@ main { margin:0 auto; padding:.5rem 3% 2rem; max-width:110rem; min-height:65vh; 
 .pill.ok { color:var(--success); } .pill.bad { color:var(--danger); }
 .queue-tools { display:flex; align-items:center; gap:.6rem; flex-wrap:wrap; margin-bottom:1rem; }
 .queue-tools button { font-size:.85rem; }
-#queue-summary { font-size:.85rem; }
+#queue-summary { display:flex; align-items:center; flex-wrap:wrap; gap:.45rem; font-size:.85rem; }
+#queue-summary button { min-height:2.5rem; padding:.4rem .7rem; }
+#queue-summary button.active { color:var(--accent); border-color:var(--accent); background:var(--card); }
+#jobs { grid-template-columns:minmax(0,1fr); gap:.55rem; }
+.job.downloading,.job.starting,.job.installing,.job.unpacking,.job.moving { border-color:var(--accent); }
 .bar { height:.25rem; background:var(--bar); border-radius:1rem; overflow:hidden; margin:.25rem 0; }
 .bar>div { height:100%; background:var(--accent); width:0; }
 .bar.indet>div { width:30%!important; }

@@ -66,6 +66,16 @@ static void clear_slot_locked(stream_t *s);
 static stream_t g_streams[MAX_STREAMS];
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+int stream_busy(void) {
+    int active = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        if (g_streams[i].active || g_streams[i].ins == 1 || g_streams[i].ins == 2) { active = 1; break; }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return active;
+}
+
 static void save_streams_locked(void) {
     char path[600], tmp[620];
     snprintf(path, sizeof path, "%s/streams.tsv", plat_app_dir());

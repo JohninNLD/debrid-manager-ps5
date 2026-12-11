@@ -72,13 +72,31 @@ const Library = (() => {
     ps4: /(^|[^a-z0-9])(ps4|cusa\d{5})/i,
     ps5: /(^|[^a-z0-9])(ps5|ppsa\d{5})/i,
     fpkg: /fpkg|\.(pkg|ffpkg)([^a-z0-9]|$)/i,
+    pkg: /\.pkg([^a-z0-9]|$)/i,
+    ppsa: /(^|[^a-z0-9])ppsa\d{5}(?!\d)/i,
   };
   function matches(item, query, on) {
     const text = [item._title, item.name, item.filename, item.path, ...(item.files || []).map(f => f.relative_path || f.name || f.path)].filter(Boolean).join("\n");
     const platforms = ["ps4", "ps5"].filter(k => on.has(k));
     return (!query || text.toLowerCase().includes(query.trim().toLowerCase())) &&
-      (!platforms.length || platforms.some(k => quick[k].test(text))) && (!on.has("fpkg") || quick.fpkg.test(text));
+      (!platforms.length || platforms.some(k => quick[k].test(text))) &&
+      ["fpkg", "pkg", "ppsa"].every(k => !on.has(k) || quick[k].test(text));
   }
-  return { normalize, mergePremiumize, compare, matches, collectGroup };
+  function orderDownloads(jobs, installs) {
+    const active = [], remaining = [], paused = [];
+    for (const j of installs) {
+      const item = { j, install: true };
+      (["starting", "installing"].includes(j.install) ? active : remaining).push(item);
+    }
+    const otherInstalls = remaining.splice(0);
+    for (const j of jobs) {
+      const item = { j, install: false };
+      if (["starting", "downloading", "unpacking", "moving"].includes(j.state)) active.push(item);
+      else if (j.state === "paused") paused.push(item);
+      else remaining.push(item);
+    }
+    return active.concat(remaining, otherInstalls, paused);
+  }
+  return { normalize, mergePremiumize, compare, matches, collectGroup, orderDownloads };
 })();
 if (typeof module !== "undefined") module.exports = Library;

@@ -1,0 +1,7 @@
+Debrid Manager 1.6.0
+
+- Find active downloads first in the new ordered queue. Filter it by active and queued items or by items needing attention.
+- Use the PKG and PPSA quick filters to find package files and PS5 title IDs.
+- See accurate extraction progress for split RAR archives.
+- Download to USB drives with fewer requests, helping prevent TorBox connection blocks.
+- Update from within the app using Payload Manager and see what's new after an update.

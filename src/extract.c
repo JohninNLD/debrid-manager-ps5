@@ -185,7 +185,7 @@ static int merge_into(const char *from, const char *to, const char *fallback) {
 
 typedef struct {
     const arc_cb *cb;
-    long long done, total; // bytes of the set's volumes read
+    long long done, total;
 } progress;
 
 static int out_of_space(int e) { return e == ENOSPC || e == EDQUOT; }
@@ -316,7 +316,7 @@ static void disk_close(disk *d) {
 typedef struct {
     const char *out;
     progress *pg;
-    int fd, files, entries, rc;
+    int fd, files, entries, rc, rar_progress;
     char rel[1024];
     long long written, size, packed, base; // base: packed bytes of the entries before this one
     disk *disk;
@@ -366,7 +366,7 @@ static int entry_write(writer_to *w, const void *buf, size_t len, long long off)
 }
 
 static void report(writer_to *w, long long done) {
-    w->pg->done = done > w->pg->total ? w->pg->total : done;
+    w->pg->done = w->pg->total > 0 && done > w->pg->total ? w->pg->total : done;
     const arc_cb *cb = w->pg->cb;
     if (cb && cb->progress) cb->progress(cb->ctx, w->pg->done, w->pg->total);
 }
@@ -374,8 +374,11 @@ static void report(writer_to *w, long long done) {
 static int seq_data(void *ctx, const void *buf, size_t len) {
     writer_to *w = ctx;
     if (entry_write(w, buf, len, w->written)) return -1;
-    double part = w->size > 0 ? (double)w->written / (double)w->size : 0;
-    report(w, w->base + (long long)(part * (double)w->packed));
+    if (w->rar_progress) report(w, w->base + w->written);
+    else {
+        double part = w->size > 0 ? (double)w->written / (double)w->size : 0;
+        report(w, w->base + (long long)(part * (double)w->packed));
+    }
     return 0;
 }
 
@@ -385,7 +388,7 @@ static int entry_end(void *ctx) {
     if (e) return write_failed(w, e); // unpack_set closes the file
     w->fd = -1;
     if (close(fd) != 0) return fail(w, out_of_space(errno) ? ARC_NOSPACE : ARC_FAILED, w->rel, strerror(errno));
-    w->base += w->packed;
+    w->base += w->rar_progress ? w->written : w->packed;
     w->files++;
     return 0;
 }
@@ -472,8 +475,9 @@ static int unpack_set(const volumes *set, int rar, const char *out, const char *
         snprintf(err, errlen, "not enough space to unpack: %lld MB free", space / 1000000);
         return ARC_NOSPACE;
     }
-    pg->done = 0, pg->total = packed;
-    writer_to w = {.out = out, .pg = pg, .fd = -1, .rc = ARC_OK, .err = err, .errlen = errlen};
+    long long total = rar ? rar_unpacked_size(set->v[0].path, password) : packed;
+    pg->done = 0, pg->total = total > 0 ? total : 0;
+    writer_to w = {.out = out, .pg = pg, .fd = -1, .rc = ARC_OK, .rar_progress = rar, .err = err, .errlen = errlen};
     w.disk = disk_open();
     if (!w.disk) fail(&w, ARC_FAILED, "", "out of memory");
     else if (rar || aeszip_is(set->v[0].path)) read_sequential(set, rar, password, &w);
