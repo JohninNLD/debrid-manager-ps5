@@ -90,7 +90,22 @@ opening it.
 
 ## Install
 
-Send `debrid-manager.elf` to the console with your payload sender, or:
+### Install with Payload Manager (recommended for updates)
+
+1. Open Payload Manager on the PS5 or visit `http://<console-ip>:8084` on the same network.
+2. Open **Settings → Manage Sources → Add Source** and paste:
+
+   `https://github.com/JohninNLD/debrid-manager-ps5/releases/latest/download/payloads.json`
+
+3. Press **Add**, open **Get Payloads**, and install **Debrid Manager** from the Debrid Manager source.
+4. Start the installed payload in Payload Manager. To start it automatically, add this catalog-installed copy to Payload Manager's autoload list.
+5. Open **Debrid Manager** under **Media** on the PS5, or visit the address in the startup notification on a phone or PC.
+
+The console needs internet access to download the source and payload. Enable the Payload Manager API in its settings for the in-app updater. The API requires Payload Manager 0.6.5 or later. Keep the source configured for future updates.
+
+### Install with a payload sender
+
+Alternatively, send `debrid-manager.elf` to the console with your payload sender, or:
 
 ```sh
 cat debrid-manager.elf > /dev/tcp/<console-ip>/9021   # Linux or macOS with bash
@@ -106,7 +121,9 @@ release of this repository at most every 6 hours, and nothing about you or your 
 
 When a newer release is available, the update button asks the local payload manager to refresh the Debrid Manager source, install the new payload and start it. The payload manager API must be enabled and this copy must have been installed from that source. Active downloads and installs must finish first. After updating, the application shows the bundled release notes once per browser.
 
-For a release, update `release-notes.txt` following `AGENTS.md`, build the payload, and create its catalog with `python3 tools/payload_catalog.py vX.Y.Z build/debrid-manager.elf > build/payloads.json`. Publish `debrid-manager.elf` and `payloads.json` as release assets, using the notes file for the annotated tag. Add `https://github.com/JohninNLD/debrid-manager-ps5/releases/latest/download/payloads.json` as a source in the payload manager.
+To make a locally uploaded or USB-imported copy updatable, follow the Payload Manager installation steps above and start the catalog-installed copy. The home-screen tile only opens the web interface; having the tile or a local payload does not associate it with a catalog. If you use autoload, select the catalog-installed copy there as well. Existing Debrid Manager settings and downloads are kept.
+
+For a release, update `release-notes.txt` following `AGENTS.md`, build the payload, and regenerate the repository catalog with `python3 tools/payload_catalog.py vX.Y.Z build/debrid-manager.elf > payloads.json`. Commit the updated catalog and publish that same `payloads.json` and `debrid-manager.elf` as release assets, using the notes file for the annotated tag. Verify the catalog checksum against the published ELF. Add `https://github.com/JohninNLD/debrid-manager-ps5/releases/latest/download/payloads.json` as a source in the payload manager.
 
 **Coming from "TorBox for PS5" (versions up to 1.2.0):** the app is called Debrid Manager from 1.3.0. Stop the old
 server first (*Stop server* on its page) and delete its home-screen tile if you installed one. On its first start the

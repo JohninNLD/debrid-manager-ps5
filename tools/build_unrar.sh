@@ -18,12 +18,21 @@ units=(rar strlist strfn pathfn smallfn global file filefn filcreat archive arcr
     sha256 blake2s hash extinfo extract volume list find unpack headers threadpool rs16 cmddata ui largepage
     filestr scantree dll qopen)
 objs=()
+pids=()
 for u in "${units[@]}"; do
     "$cxx" -O2 -std=c++17 -w -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -DRARDLL -DSILENT -DRAR_SMP ${flags[@]+"${flags[@]}"} -c "$src/$u.cpp" -o "$out/$u.o" &
+    pids+=("$!")
     objs+=("$out/$u.o")
-    (( ${#objs[@]} % 8 )) || wait
+    if (( ${#pids[@]} == 8 )); then
+        failed=0
+        for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+        (( failed == 0 )) || exit 1
+        pids=()
+    fi
 done
-wait
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+(( failed == 0 )) || exit 1
 for o in "${objs[@]}"; do [[ -f $o ]] || { echo "unrar: $o was not built" >&2; exit 1; }; done
 rm -f "$out/libunrar.a"
 "$ar" rcs "$out/libunrar.a" "${objs[@]}"

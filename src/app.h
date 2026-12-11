@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define APP_NAME "Debrid Manager" // shown in the page, the notifications and the home-screen tile
-#define APP_VERSION "1.7.0"
+#define APP_VERSION "1.8.0"
 #define APP_TITLE_ID "PPSA97630"
 #define APP_REPO "JohninNLD/debrid-manager-ps5" // GitHub repository whose releases the update check reads
 #define APP_PORT 8089

@@ -1,5 +1,4 @@
-Debrid Manager 1.7.0
+Debrid Manager 1.8.0
 
-- Browse a more compact library with file actions directly under each title.
-- See only items that are ready to download.
-- Choose day-first or month-first dates in Settings.
+- Clearer update guidance when a payload was uploaded locally or its source is missing.
+- Install from the Debrid Manager source in Payload Manager to receive in-app updates.

@@ -114,6 +114,8 @@ build_host() {
 build_payload() {
     gen_assets
     local hb=${PS5_HOMEBREW:-$sdk/target/user/homebrew}
+    [[ -x $sdk/bin/prospero-clang && -x $sdk/bin/prospero-clang++ ]] || { echo "PS5 payload SDK compiler not found: $sdk/bin" >&2; return 1; }
+    rm -f "$out/debrid-manager.elf"
     local ppath=$PATH # macOS: the SDK's clang wrapper needs Homebrew's LLVM 18 on PATH
     for llvm in /opt/homebrew/opt/llvm@18/bin /usr/local/opt/llvm@18/bin; do
         if [[ -d $llvm ]]; then ppath="$llvm:$ppath"; break; fi
@@ -158,6 +160,6 @@ case ${1:-all} in
 host) build_host ;;
 payload) build_payload ;;
 package) package ;;
-all) build_host && build_payload && package ;;
+all) build_host; build_payload; package ;;
 *) echo "usage: $0 host|payload|package|all" >&2; exit 2 ;;
 esac

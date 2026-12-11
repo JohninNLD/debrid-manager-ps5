@@ -154,7 +154,7 @@ int update_install(char *version, size_t version_len, char *err, size_t errlen) 
     if (pthread_mutex_trylock(&g_install_lock)) { snprintf(err, errlen, "an update is already in progress"); return -1; }
     sbuf reply; sb_init(&reply);
     int rc = -1;
-    char slot[128] = "", encoded[400], path[450];
+    char slot[128] = "", encoded[400], path[450], reason[64] = "";
     if (dl_busy() || stream_busy()) { snprintf(err, errlen, "wait for downloads and installs to finish before updating"); goto done; }
     if (manager_call("GET", "info", &reply, err, errlen)) goto done;
     if (json_int(json_find(reply.data, "api"), 0) < 1 || json_bool(json_find(reply.data, "enabled")) != 1) {
@@ -163,12 +163,28 @@ int update_install(char *version, size_t version_len, char *err, size_t errlen) 
     if (manager_call("GET", "status?id=debrid-manager&refresh=1", &reply, err, errlen)) goto done;
     const char *items = json_find(reply.data, "slots");
     for (const char *it = json_array_first(items); it; it = json_array_next(it)) {
-        if (json_bool(json_find(it, "updatable")) != 1) continue;
+        if (json_bool(json_find(it, "updatable")) != 1) {
+            char current_reason[64] = "";
+            json_string(json_find(it, "reason"), current_reason, sizeof current_reason);
+            if (!reason[0] || strcmp(current_reason, "local_slot"))
+                snprintf(reason, sizeof reason, "%s", current_reason);
+            continue;
+        }
         if (json_bool(json_find(it, "stale")) == 1) { snprintf(err, errlen, "the payload manager catalog is stale; try again later"); goto done; }
         json_string(json_find(it, "slot"), slot, sizeof slot);
         break;
     }
-    if (!slot[0]) { snprintf(err, errlen, "install Debrid Manager from its payload manager source first"); goto done; }
+    if (!slot[0]) {
+        if (!strcmp(reason, "local_slot"))
+            snprintf(err, errlen, "this copy was uploaded locally. Install Debrid Manager from its catalog in Payload Manager to enable updates");
+        else if (!strcmp(reason, "source_removed"))
+            snprintf(err, errlen, "the Payload Manager source was removed; add it again and install Debrid Manager from it");
+        else if (!strcmp(reason, "not_in_catalog"))
+            snprintf(err, errlen, "the installed copy is no longer listed in its Payload Manager source");
+        else
+            snprintf(err, errlen, "no updatable copy found; install Debrid Manager from its catalog in Payload Manager");
+        goto done;
+    }
     url_encode(slot, encoded, sizeof encoded);
     snprintf(path, sizeof path, "update?slot=%s", encoded);
     if (manager_call("POST", path, &reply, err, errlen)) goto done;
